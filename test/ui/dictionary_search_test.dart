@@ -1,7 +1,10 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:lexilearn/data/dictionary/dictionary_engine.dart';
 import 'package:lexilearn/data/dictionary/dictionary_models.dart';
+import 'package:lexilearn/data/dictionary/dictionary_store.dart';
 import 'package:lexilearn/ui/dictionary/dictionary_search_controller.dart';
 import 'package:lexilearn/ui/dictionary/dictionary_word_screen.dart';
 import 'package:lexilearn/ui/theme/app_theme.dart';
@@ -207,4 +210,109 @@ void main() {
       expect(opened, 1);
     });
   });
+
+  group('overlapping dictionary searches', () {
+    late _GatedDictionaryStore store;
+    late DictionarySearchController controller;
+
+    setUp(() {
+      store = _GatedDictionaryStore(fixture.database);
+      controller = DictionarySearchController(
+        engine: DictionaryEngine(
+          store: store,
+          morphology: fixture.morphology,
+        ),
+      );
+    });
+
+    tearDown(() => controller.dispose());
+
+    List<String> words() => controller.items
+        .whereType<DictionaryWordItem>()
+        .map((item) => item.entry.word)
+        .toList(growable: false);
+
+    test('a slow earlier lookup cannot overwrite the newer query', () async {
+      final slow = controller.search('child');
+      await controller.search('abandon');
+
+      expect(controller.query, 'abandon');
+      expect(words(), contains('abandon'));
+      expect(words(), isNot(contains('child')));
+
+      store.childGate.complete();
+      await slow;
+
+      expect(controller.query, 'abandon');
+      expect(words(), contains('abandon'));
+      expect(words(), isNot(contains('child')));
+      expect(controller.isSearching, isFalse);
+    });
+
+    test('a stale failure cannot replace the newer query answer', () async {
+      final slow = controller.search('child');
+      await controller.search('abandon');
+
+      store.failGated = true;
+      store.childGate.complete();
+      await slow;
+
+      expect(controller.error, isNull);
+      expect(controller.query, 'abandon');
+      expect(words(), contains('abandon'));
+      expect(controller.isSearching, isFalse);
+    });
+
+    test('clear discards an in-flight lookup', () async {
+      final slow = controller.search('child');
+      controller.clear();
+      expect(controller.query, isEmpty);
+      expect(controller.items, isEmpty);
+      expect(controller.isSearching, isFalse);
+
+      store.childGate.complete();
+      await slow;
+
+      expect(controller.query, isEmpty);
+      expect(controller.items, isEmpty);
+      expect(controller.isSearching, isFalse);
+    });
+
+    test('an empty query discards an in-flight lookup', () async {
+      final slow = controller.search('child');
+      await controller.search('   ');
+
+      expect(controller.query, '   ');
+      expect(controller.items, isEmpty);
+      expect(controller.isSearching, isFalse);
+
+      store.childGate.complete();
+      await slow;
+
+      expect(controller.query, '   ');
+      expect(controller.items, isEmpty);
+      expect(controller.isSearching, isFalse);
+    });
+  });
+}
+
+/// A store that holds any query touching `child` until the test releases it, so
+/// the `child` lookup is guaranteed to land after a newer query.
+class _GatedDictionaryStore extends DictionaryStore {
+  _GatedDictionaryStore(super.executor);
+
+  final Completer<void> childGate = Completer<void>();
+  bool failGated = false;
+
+  @override
+  Future<List<DictionaryEntry>> entriesByNormsWithSenses(
+    List<String> norms, {
+    bool withExamples = false,
+  }) async {
+    if (norms.contains('child')) {
+      await childGate.future;
+      if (failGated) throw StateError('stale dictionary read failed');
+    }
+    return super.entriesByNormsWithSenses(norms, withExamples: withExamples);
+  }
 }

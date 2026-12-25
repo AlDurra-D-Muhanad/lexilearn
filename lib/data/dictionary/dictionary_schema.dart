@@ -21,10 +21,9 @@
 /// it ships in `assets/` beside the fonts and the wallpapers. Two consequences,
 /// both deliberate:
 ///
-///  * `databaseSchemaVersion` stays at **2**. A v1 to v2 migration has already
-///    shipped this session; a second, unrelated bump for a read-only reference
-///    table would be the version-counter collision fixed in `898ec02` and
-///    `ff7932c` all over again.
+///  * `databaseSchemaVersion` belongs to `lib/data/database.dart` and moves
+///    for the app database's own migrations; this read-only reference file has
+///    its own [dictionarySchemaVersion] and is never migrated.
 ///  * A backup exports favourites and progress, not 25 MB of dictionary.
 ///    `BackupDocument` never mentions this file, so it cannot.
 ///

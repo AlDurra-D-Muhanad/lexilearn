@@ -5,6 +5,7 @@ import 'package:lexilearn/core/clock.dart';
 import 'package:lexilearn/data/vocab_repository.dart';
 import 'package:lexilearn/domain/quiz_generator.dart';
 import 'package:lexilearn/domain/quiz_question.dart';
+import 'package:lexilearn/domain/vocab_entry.dart';
 
 /// State machine for one quiz run.
 ///
@@ -75,12 +76,25 @@ class QuizController extends ChangeNotifier {
   int? _selectedIndex;
   bool _started = false;
   bool _sessionSaved = false;
+  Object? _startError;
   DateTime? _startedAt;
 
   /// Set in [dispose]. See [_notifyIfAlive].
   bool _disposed = false;
 
   QuizQuestion? get question => _question;
+
+  /// Why [start] failed to read the pack, or `null` when it did not.
+  ///
+  /// **A failure is a state the screen renders, not an exception that escapes
+  /// an unawaited call.** `QuizSetupScreen` fires `start()` without awaiting it
+  /// and `QuizScreen` draws `_LoadingScreen` whenever there is no question yet;
+  /// without this field an unreadable pack left that loading sentence on screen
+  /// forever. [start] catches the read failure (`StateError` from a closed
+  /// database included), records it here and notifies so the screen can show a
+  /// retry instead of spinning. Calling [start] again clears it and retries.
+  Object? get startError => _startError;
+
   int get answeredCount => _answered;
   int get correctCount => _correct;
   int get questionCount => _questionCount;
@@ -170,7 +184,24 @@ class QuizController extends ChangeNotifier {
   /// read; it is declining to be told about the answer.
   Future<void> start() async {
     _startedAt = _clock();
-    final entries = await repository.entries(packKey);
+    if (_startError != null) {
+      // Retrying after a failure: clear the error first so the screen goes
+      // back to its loading state rather than leaving the retry button live
+      // while the second read is in flight.
+      _startError = null;
+      _notifyIfAlive();
+    }
+    List<VocabEntry> entries;
+    try {
+      entries = await repository.entries(packKey);
+    } on Object catch (error) {
+      // A closed database throws `StateError`, not an `Exception`, so the
+      // catch is deliberately broad. The screen reads [startError] and offers
+      // a retry; the read must never become an uncaught async error.
+      _startError = error;
+      _notifyIfAlive();
+      return;
+    }
     // **A session is never longer than the pack it is drawn from.** The
     // generator cycles a short pack rather than running out, so a hundred
     // questions over one word is a hundred questions about the same word —
@@ -214,11 +245,20 @@ class QuizController extends ChangeNotifier {
     // nothing. All four call sites go through [_notifyIfAlive].
     _notifyIfAlive();
 
-    await repository.recordAnswer(
-      packKey: packKey,
-      entryId: question.answer.id,
-      wasCorrect: wasCorrect,
-    );
+    try {
+      await repository.recordAnswer(
+        packKey: packKey,
+        entryId: question.answer.id,
+        wasCorrect: wasCorrect,
+      );
+    } on Object {
+      // At most one progress row, for the question on screen — the same
+      // contract `FlashcardController.answer` states. A database closed under a
+      // write still in flight (a route popped, the app torn down, a test
+      // ending) throws a `StateError`, which is not an `Exception`; the whole
+      // answer was already scored and drawn before the write, so swallowing it
+      // costs one progress row and nothing the user can see.
+    }
   }
 
   /// Moves to the next question, or ends the session.
@@ -257,12 +297,20 @@ class QuizController extends ChangeNotifier {
   Future<void> _saveSession() async {
     if (_sessionSaved || _answered == 0) return;
     _sessionSaved = true;
-    await repository.finishSession(
-      packKey: packKey,
-      startedAt: _startedAt ?? _clock(),
-      totalQuestions: _answered,
-      correctCount: _correct,
-    );
+    try {
+      await repository.finishSession(
+        packKey: packKey,
+        startedAt: _startedAt ?? _clock(),
+        totalQuestions: _answered,
+        correctCount: _correct,
+      );
+    } on Object {
+      // Same guard and same reason as `answer`: the finish screen is already
+      // showing, and a closed database must not turn completing a quiz into an
+      // uncaught async error. The flag stays set: one session summary is the
+      // most that can be lost, and the retry would only hit the same closed
+      // handle.
+    }
   }
 
   @override

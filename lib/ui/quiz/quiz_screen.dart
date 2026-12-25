@@ -20,6 +20,9 @@ const String _wrongBanner = 'إجابة خاطئة';
 const String _next = 'التالي';
 const String _finish = 'إنهاء';
 const String _loading = 'جارٍ التحميل…';
+const String _loadFailed = 'تعذّر تحميل الأسئلة.';
+const String _retry = 'إعادة المحاولة';
+const String _back = 'رجوع';
 
 /// The counter row's height: the Latin caption line plus the gap under it, and
 /// the thickness of the fill it sits beside.
@@ -59,8 +62,13 @@ class QuizScreen extends StatelessWidget {
 
     // Between being pushed and the pack read answering there is no question yet
     // and the session has not finished either. Showing the result screen here
-    // would open every quiz on "session complete".
+    // would open every quiz on "session complete". A read that failed is a
+    // third case: it must say so and offer a retry rather than leaving the
+    // static loading sentence on screen forever.
     if (question == null) {
+      if (controller.startError != null) {
+        return _StartErrorScreen(controller: controller);
+      }
       return controller.isFinished
           ? const QuizResultScreen()
           : const _LoadingScreen();
@@ -182,13 +190,15 @@ class _ProgressRow extends StatelessWidget {
                 value: controller.progress,
                 minHeight: _progressTrackHeight,
                 backgroundColor: isDark ? AppColors.borderDark : AppColors.borderLight,
-                // The artwork's **dark** phone draws the progression beneath the
-                // heading in the brand amber, not in the primary purple it uses
-                // in light. `null` leaves the theme's value alone, which is the
-                // purple `colorScheme.primary` already carries. This is the
-                // accent doing the job `design_tokens.dart` says it may do —
-                // filling, never body text.
-                color: AppColors.gold,
+                // **The accent ink, per mode: gold in the dark theme and the
+                // body ink in the light one.** The old gold fill was only
+                // 1.95 : 1 against the light track, which is below the 3 : 1
+                // non-text minimum. `accentInk` is the same token the flashcards
+                // bar and every other accent use, and it clears the threshold
+                // in both modes. Filling, never body text.
+                valueColor: AlwaysStoppedAnimation<Color>(
+                  AppColors.accentInk(isDark),
+                ),
               ),
             ),
           ),
@@ -398,6 +408,12 @@ class _OptionTile extends StatelessWidget {
         ),
         child: Material(
           type: MaterialType.transparency,
+          // Clipped to the option's own radius so the pressed wash fills the
+          // rounded tile rather than spilling into square corners.
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(AppRadii.md),
+          ),
+          clipBehavior: Clip.antiAlias,
           child: InkWell(
             borderRadius: BorderRadius.circular(AppRadii.md),
             onTap: answered ? null : () => controller.answer(index),
@@ -435,6 +451,59 @@ class _OptionTile extends StatelessWidget {
                     Icon(Icons.cancel, color: verdict.wrongInk),
                 ],
               ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// The pack read failed, with a way to try again or leave.
+///
+/// The static loading screen used to be the last thing on screen when the read
+/// failed, because [QuizController.start] had no error state to publish. This
+/// replaces it with a sentence and two real actions; it uses no indeterminate
+/// spinner for the same reason [_LoadingScreen] does not.
+class _StartErrorScreen extends StatelessWidget {
+  const _StartErrorScreen({required this.controller});
+
+  final QuizController controller;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final isDark = theme.brightness == Brightness.dark;
+    final secondary =
+        isDark ? AppColors.textSecondaryDark : AppColors.textSecondaryLight;
+
+    return Scaffold(
+      body: SafeArea(
+        child: Center(
+          child: Padding(
+            padding: const EdgeInsets.all(AppSpacing.m),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: <Widget>[
+                Text(
+                  _loadFailed,
+                  textAlign: TextAlign.center,
+                  style: theme.textTheme.bodyMedium?.copyWith(color: secondary),
+                ),
+                const SizedBox(height: AppSpacing.m),
+                FilledButton(
+                  onPressed: controller.start,
+                  style: FilledButton.styleFrom(
+                    shape: const StadiumBorder(),
+                  ),
+                  child: const Text(_retry),
+                ),
+                const SizedBox(height: AppSpacing.s),
+                TextButton(
+                  onPressed: () => Navigator.of(context).maybePop(),
+                  child: const Text(_back),
+                ),
+              ],
             ),
           ),
         ),

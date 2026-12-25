@@ -65,7 +65,7 @@ class DictionaryController extends ChangeNotifier {
     controller._engine = engine;
     controller._status = DictionaryStatus.ready;
     controller._progress = 1;
-    controller._ready.complete(engine);
+    controller._settled.complete();
     return controller;
   }
 
@@ -104,12 +104,17 @@ class DictionaryController extends ChangeNotifier {
   DictionaryEngine? _engine;
   bool _disposed = false;
 
-  /// Completed when the engine is there.
+  /// Completed once [start] has settled — with an engine, a failure, or a
+  /// disposal while the copy was in flight.
   ///
-  /// **A completer rather than a poll**, so a screen that needs the
-  /// dictionary can wait for it instead of being told "not yet" and having to
-  /// ask again.
-  final Completer<DictionaryEngine> _ready = Completer<DictionaryEngine>();
+  /// **A completer rather than a poll**, so a caller that needs the dictionary
+  /// while it is installing can wait for the outcome instead of being told "not
+  /// yet" and having to ask again. It is deliberately `void`, not an engine: the
+  /// outcome is read back off [status] and [engine], which is the one place that
+  /// knows whether the wait ended in success, failure or teardown. Completing
+  /// with an error would leave an unhandled error whenever nobody happened to
+  /// be waiting at the moment [start] failed.
+  final Completer<void> _settled = Completer<void>();
 
   /// The attribution, read once out of `meta`.
   Future<DictionaryAttribution>? _attribution;
@@ -126,6 +131,9 @@ class DictionaryController extends ChangeNotifier {
   /// The engine, or null until the dictionary is ready.
   DictionaryEngine? get engine => _engine;
 
+  /// Whether this controller has been disposed or its engine closed.
+  bool get isClosed => _disposed || (_engine?.isClosed ?? false);
+
   /// Whether the dictionary can be searched.
   bool get isReady => _engine != null;
 
@@ -137,12 +145,43 @@ class DictionaryController extends ChangeNotifier {
   /// **The licence obligation, and it is read once.** The attribution screen
   /// needs the licence, its URL and the three upstream sources, and they do
   /// not change while the app is running.
-  Future<DictionaryAttribution> attribution() {
-    final engine = _engine;
-    if (engine == null) {
-      return _ready.future.then((ready) => ready.attribution());
+  ///
+  /// **Never hangs on a dictionary that will not arrive.** When the engine is
+  /// open this reads `meta`; while [start] is still installing it waits for the
+  /// outcome and then either reads `meta` or fails; and when no install is
+  /// running — [DictionaryStatus.idle], [DictionaryStatus.failed], or a
+  /// controller that has been disposed — it fails immediately with a
+  /// [StateError] instead of returning a future that never completes. The
+  /// caller (`_SourcesCard`) catches that and shows its failure sentence, which
+  /// is what discharges the licence obligation honestly: it says the sources
+  /// could not be read rather than spinning forever.
+  Future<DictionaryAttribution> attribution() async {
+    final ready = _engine;
+    if (ready != null) {
+      return _attribution ??= ready.attribution();
     }
-    return _attribution ??= engine.attribution();
+    if (_status == DictionaryStatus.installing && !_disposed) {
+      await _settled.future;
+      final opened = _engine;
+      if (opened != null && !_disposed) {
+        return _attribution ??= opened.attribution();
+      }
+    }
+    throw StateError(_attributionUnavailableMessage());
+  }
+
+  String _attributionUnavailableMessage() {
+    if (_disposed) return 'Dictionary controller has been disposed.';
+    switch (_status) {
+      case DictionaryStatus.idle:
+        return 'Dictionary has not been started.';
+      case DictionaryStatus.installing:
+        return 'Dictionary installation did not finish.';
+      case DictionaryStatus.failed:
+        return 'Dictionary installation failed: $_error';
+      case DictionaryStatus.ready:
+        return 'Dictionary engine is not open.';
+    }
   }
 
   /// Installs the dictionary, if the seams for it are there.
@@ -180,18 +219,34 @@ class DictionaryController extends ChangeNotifier {
         path: target,
         morphology: morphology,
       );
+      if (_disposed) {
+        // **Disposed while the copy or open was in flight.** The engine was
+        // opened after the widget that owned this controller went away, so
+        // close it here rather than attach a ready database to nothing.
+        await engine.close();
+        _completeSettled();
+        return;
+      }
       _engine = engine;
       repository?.attachDictionary(engine);
       onEngineReady?.call(engine);
-      if (!_ready.isCompleted) _ready.complete(engine);
       _status = DictionaryStatus.ready;
       _progress = 1;
+      _completeSettled();
       _notifyIfAlive();
     } on Object catch (error) {
       _error = error;
       _status = DictionaryStatus.failed;
+      // A caller waiting in `attribution()` while the copy ran must be woken
+      // so it can fail promptly rather than wait on a completer nothing will
+      // ever complete.
+      _completeSettled();
       _notifyIfAlive();
     }
+  }
+
+  void _completeSettled() {
+    if (!_settled.isCompleted) _settled.complete();
   }
 
   void _notifyIfAlive() {
@@ -200,7 +255,14 @@ class DictionaryController extends ChangeNotifier {
 
   @override
   void dispose() {
+    if (_disposed) return;
     _disposed = true;
+    // Wake anyone waiting inside `attribution()` while the copy was in flight;
+    // they re-check `_disposed` and fail instead of waiting forever.
+    _completeSettled();
+    final engine = _engine;
+    _engine = null;
+    if (engine != null) unawaited(engine.close());
     super.dispose();
   }
 }

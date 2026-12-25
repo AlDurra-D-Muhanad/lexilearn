@@ -2,6 +2,7 @@ import 'dart:convert';
 
 import 'backup_document.dart';
 import 'dictionary_pack.dart';
+import 'my_favourites_pack.dart';
 import 'pack_codec.dart';
 import 'quiz_session_result.dart';
 import 'vocab_pack.dart';
@@ -62,6 +63,7 @@ class BackupCodec {
               'entryId': favorite.entryId,
             },
         ],
+        'settings': <String, String>{...document.settings},
       });
 
   static BackupDocument decode(String jsonText) {
@@ -74,7 +76,16 @@ class BackupCodec {
           'This is not a backup file. Import it as a vocabulary pack instead.');
     }
 
-    final version = (document['schemaVersion'] as num?)?.toInt();
+    final rawVersion = document['schemaVersion'];
+    if (rawVersion is! num) {
+      throw const PackDecodeException(
+          'The backup is missing a numeric "schemaVersion".');
+    }
+    final version = wholeNumberOrNull(rawVersion);
+    if (version == null) {
+      throw const PackDecodeException(
+          'The backup\'s "schemaVersion" must be a whole number.');
+    }
     if (version != BackupDocument.currentSchemaVersion) {
       throw PackDecodeException(
           'Unsupported backup version $version. This app reads version '
@@ -85,33 +96,173 @@ class BackupCodec {
     if (exportedAtRaw is! String) {
       throw const PackDecodeException('The backup is missing "exportedAt".');
     }
+    final exportedAt = _parseDate(exportedAtRaw, '"exportedAt"');
 
-    final packs = <VocabPack>[
-      for (final raw in _list(document, 'packs'))
-        VocabPack.fromJson((raw as Map<dynamic, dynamic>).cast<String, Object?>()),
-    ];
+    final rawPacks = _list(document, 'packs');
+    final packs = <VocabPack>[];
+    final seenPackIds = <String>{};
+    for (var index = 0; index < rawPacks.length; index++) {
+      final raw = rawPacks[index];
+      if (raw is! Map) {
+        throw PackDecodeException(
+            'Pack #${index + 1} in the backup is not an object.');
+      }
+      final pack =
+          PackCodec.packFromDocument(PackCodec.stringKeyedMap(raw, 'Pack #${index + 1}'));
+      if (pack.packId == myFavouritesPackKey) {
+        throw const PackDecodeException(
+            'This file claims the reserved pack id "my_favourites", which belongs '
+            'to "My favourites" and cannot be imported.');
+      }
+      if (pack.packId == dictionaryPackKey) {
+        throw const PackDecodeException(
+            'This backup claims the reserved pack id "dictionary_en_ar", which '
+            'belongs to the built-in dictionary. The dictionary is reference '
+            'data and is never carried in a backup.');
+      }
+      if (!seenPackIds.add(pack.packId)) {
+        throw PackDecodeException(
+            'The backup has more than one pack with the id "${pack.packId}".');
+      }
+      packs.add(pack);
+    }
+
+    final rawProgress = _list(document, 'progress');
     final progress = <WordProgress>[
-      for (final raw in _list(document, 'progress'))
-        _progressFromJson((raw as Map<dynamic, dynamic>).cast<String, Object?>()),
+      for (var index = 0; index < rawProgress.length; index++)
+        _progressFromJson(_object(rawProgress[index], 'Progress row #${index + 1}')),
     ];
+    final rawSessions = _list(document, 'sessions');
     final sessions = <QuizSessionResult>[
-      for (final raw in _list(document, 'sessions'))
-        _sessionFromJson((raw as Map<dynamic, dynamic>).cast<String, Object?>()),
+      for (var index = 0; index < rawSessions.length; index++)
+        _sessionFromJson(_object(rawSessions[index], 'Session row #${index + 1}')),
     ];
+    final rawFavorites = _list(document, 'favorites');
     final favorites = <BackupFavorite>[
-      for (final raw in _list(document, 'favorites'))
-        _favoriteFromJson((raw as Map<dynamic, dynamic>).cast<String, Object?>()),
+      for (var index = 0; index < rawFavorites.length; index++)
+        _favoriteFromJson(
+            _object(rawFavorites[index], 'Saved word #${index + 1}')),
     ];
+    final settings = _settingsFromJson(document['settings']);
     _checkFavoritesResolve(packs, favorites);
+    _checkProgressResolve(packs, progress);
+    _checkSessionsResolve(packs, sessions);
 
     return BackupDocument(
-      exportedAt: DateTime.parse(exportedAtRaw),
+      exportedAt: exportedAt,
       packs: packs,
       progress: progress,
       sessions: sessions,
       favorites: favorites,
+      settings: settings,
     );
   }
+
+  /// Decodes the optional `settings` map.
+  ///
+  /// Missing or null is an empty map. Anything else must be an object whose
+  /// keys and values this build understands: a future build's setting cannot
+  /// be restored safely, and silently dropping it would be a silent change on
+  /// the new phone rather than the refusal the schema promises.
+  static Map<String, String> _settingsFromJson(Object? raw) {
+    if (raw == null) return const <String, String>{};
+    if (raw is! Map) {
+      throw const PackDecodeException(
+          'The backup\'s "settings" is not an object.');
+    }
+    final result = <String, String>{};
+    for (final entry in raw.entries) {
+      final key = entry.key;
+      if (key is! String) {
+        throw const PackDecodeException(
+            'The backup\'s "settings" has a non-string key.');
+      }
+      if (key != themeModeSettingKey) {
+        throw PackDecodeException(
+            'The backup\'s "settings" names an unknown setting "$key".');
+      }
+      final value = entry.value;
+      if (value is! String) {
+        throw PackDecodeException(
+            'The backup\'s setting "$key" must be a string.');
+      }
+      if (!themeModeSettingValues.contains(value)) {
+        throw PackDecodeException(
+            'The backup\'s "$key" has an unknown value "$value".');
+      }
+      result[key] = value;
+    }
+    return result;
+  }
+
+  /// A row of a list in the backup, or a sentence saying which row is not an
+  /// object. `(raw as Map)` used to throw a bare `TypeError`.
+  static Map<String, Object?> _object(Object? raw, String at) {
+    if (raw is! Map) {
+      throw PackDecodeException('$at in the backup is not an object.');
+    }
+    return PackCodec.stringKeyedMap(raw, at);
+  }
+
+  /// Parses an ISO-8601 date, naming the field and the value on failure.
+  ///
+  /// `DateTime.parse` throws `FormatException`, which `PacksController` does
+  /// not catch; a hand-edited date must reach the user as a sentence like every
+  /// other malformed input.
+  static DateTime _parseDate(String raw, String field) {
+    final parsed = DateTime.tryParse(raw);
+    if (parsed == null) {
+      throw PackDecodeException(
+          'The backup\'s $field is not a valid date: "$raw".');
+    }
+    return parsed;
+  }
+
+  static String _requiredString(
+    Map<String, Object?> json,
+    String key,
+    String at,
+  ) {
+    final value = json[key];
+    if (value is! String) {
+      throw PackDecodeException('$at in the backup is missing a string "$key".');
+    }
+    return value;
+  }
+
+  static int _optionalInt(
+    Map<String, Object?> json,
+    String key,
+    String at,
+  ) {
+    final value = json[key];
+    if (value == null) return 0;
+    if (value is! num) {
+      throw PackDecodeException('$at in the backup has a non-numeric "$key".');
+    }
+    final whole = wholeNumberOrNull(value);
+    if (whole == null) {
+      throw PackDecodeException('$at in the backup has a non-integer "$key".');
+    }
+    return whole;
+  }
+
+  static int _nonNegativeInt(
+    Map<String, Object?> json,
+    String key,
+    String at,
+  ) {
+    final value = _optionalInt(json, key, at);
+    if (value < 0) {
+      throw PackDecodeException('$at in the backup has a negative "$key".');
+    }
+    return value;
+  }
+
+  static String _packIdsMessage(String list, String packKey) =>
+      'The backup\'s "$list" names a pack called "$packKey", and this file has '
+      'no pack by that name. Either the pack was removed before it was exported, '
+      'or the file was edited.';
 
   /// Every saved word must name a pack **this file carries**.
   ///
@@ -177,23 +328,100 @@ class BackupCodec {
     return value;
   }
 
-  static WordProgress _progressFromJson(Map<String, Object?> json) => WordProgress(
-        entryId: json['entryId'] as String,
-        packKey: json['packKey'] as String,
-        attempts: (json['attempts'] as num?)?.toInt() ?? 0,
-        correct: (json['correct'] as num?)?.toInt() ?? 0,
-        lastSeenAt: json['lastSeenAt'] == null
-            ? null
-            : DateTime.parse(json['lastSeenAt']! as String),
-      );
+  /// **Progress must name a pack this file carries (or the dictionary), for
+  /// the same reason the favourites check above exists.** A row filed under a
+  /// pack the document never names used to decode cleanly and restore as an
+  /// orphan: harmless at best, a record of work done in a pack that is not on
+  /// the phone at worst. The dictionary is allowed because its row survives a
+  /// restore and its progress is real user data; `my_favourites` is not, because
+  /// answers given through the derived pack are filed under the source pack and
+  /// a row under that key can only be a duplicate left by an older build.
+  static void _checkProgressResolve(
+    List<VocabPack> packs,
+    List<WordProgress> progress,
+  ) {
+    if (progress.isEmpty) return;
+    final packIds = <String>{for (final pack in packs) pack.packId};
+    for (final row in progress) {
+      if (packIds.contains(row.packKey)) continue;
+      if (row.packKey == dictionaryPackKey) continue;
+      throw PackDecodeException(_packIdsMessage('progress', row.packKey));
+    }
+  }
 
-  static QuizSessionResult _sessionFromJson(Map<String, Object?> json) =>
-      QuizSessionResult(
-        packKey: json['packKey'] as String,
-        startedAt: DateTime.parse(json['startedAt']! as String),
-        totalQuestions: (json['totalQuestions'] as num?)?.toInt() ?? 0,
-        correctCount: (json['correctCount'] as num?)?.toInt() ?? 0,
-      );
+  /// **Sessions use the same rule, with one extra legitimate key.**
+  ///
+  /// A quiz played in the derived «مفضلتي» pack is filed under
+  /// `my_favourites` itself — a session row carries no entry id, so there is
+  /// nothing to resolve — and [VocabRepository.exportBackupJson] exports it. If
+  /// this check refused that key, a user who had played a favourites quiz could
+  /// export a backup and then be refused their own file.
+  static void _checkSessionsResolve(
+    List<VocabPack> packs,
+    List<QuizSessionResult> sessions,
+  ) {
+    if (sessions.isEmpty) return;
+    final packIds = <String>{for (final pack in packs) pack.packId};
+    for (final session in sessions) {
+      if (packIds.contains(session.packKey)) continue;
+      if (session.packKey == dictionaryPackKey) continue;
+      if (session.packKey == myFavouritesPackKey) continue;
+      throw PackDecodeException(_packIdsMessage('sessions', session.packKey));
+    }
+  }
+
+  static WordProgress _progressFromJson(Map<String, Object?> json) {
+    const at = 'A progress row';
+    final entryId = _requiredString(json, 'entryId', at);
+    final packKey = _requiredString(json, 'packKey', at);
+    final lastSeenRaw = json['lastSeenAt'];
+    final DateTime? lastSeenAt;
+    if (lastSeenRaw == null) {
+      lastSeenAt = null;
+    } else if (lastSeenRaw is String) {
+      lastSeenAt = _parseDate(lastSeenRaw, '"lastSeenAt"');
+    } else {
+      throw const PackDecodeException(
+          'A progress row in the backup has a non-string "lastSeenAt".');
+    }
+    final attempts = _nonNegativeInt(json, 'attempts', at);
+    final correct = _nonNegativeInt(json, 'correct', at);
+    if (correct > attempts) {
+      throw const PackDecodeException(
+          'A progress row in the backup has more "correct" answers than '
+          '"attempts".');
+    }
+    return WordProgress(
+      entryId: entryId,
+      packKey: packKey,
+      attempts: attempts,
+      correct: correct,
+      lastSeenAt: lastSeenAt,
+    );
+  }
+
+  static QuizSessionResult _sessionFromJson(Map<String, Object?> json) {
+    const at = 'A session row';
+    final packKey = _requiredString(json, 'packKey', at);
+    final startedAtRaw = json['startedAt'];
+    if (startedAtRaw is! String) {
+      throw const PackDecodeException(
+          'A session row in the backup is missing a string "startedAt".');
+    }
+    final totalQuestions = _nonNegativeInt(json, 'totalQuestions', at);
+    final correctCount = _nonNegativeInt(json, 'correctCount', at);
+    if (correctCount > totalQuestions) {
+      throw const PackDecodeException(
+          'A session row in the backup has more "correctCount" answers than '
+          '"totalQuestions".');
+    }
+    return QuizSessionResult(
+      packKey: packKey,
+      startedAt: _parseDate(startedAtRaw, '"startedAt"'),
+      totalQuestions: totalQuestions,
+      correctCount: correctCount,
+    );
+  }
 
   /// Both keys are required, not defaulted.
   ///

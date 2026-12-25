@@ -6,35 +6,48 @@ class ProgressDao {
 
   final Database _db;
 
-  /// Upsert in a single statement so a killed app can never leave attempts and
-  /// correct counts out of step with each other.
+  /// Upserts without modern SQL syntax, so a killed app cannot leave attempts
+  /// and correct counts out of step with each other.
+  ///
+  /// The pair is `INSERT OR IGNORE` followed by an in-place `UPDATE`, inside a
+  /// transaction. It is the same shape `PackDao._writePackRow` uses because
+  /// Android 8 and 9 ship SQLite older than 3.24 and cannot parse the newer
+  /// `ON CONFLICT ... DO UPDATE` form. The transaction is what serializes the
+  /// two statements: on their own, two concurrent first answers both see the
+  /// insert ignored and add a second attempt.
   ///
   /// Pinned by `progress_dao_test.dart :: concurrent records never lose an
-  /// attempt`. Rewritten as read-then-write, twenty concurrent calls leave
-  /// `attempts` at 1 instead of 20 while every other test still passes — so
-  /// this is a claim worth keeping and worth a test.
+  /// attempt` and `:: record uses syntax older SQLite understands, not UPSERT`.
   Future<void> record({
     required String packKey,
     required String entryId,
     required bool wasCorrect,
     required DateTime at,
   }) async {
-    await _db.rawInsert(
-      '''
-      INSERT INTO word_progress (entry_id, pack_key, attempts, correct_count, last_seen_at)
-      VALUES (?, ?, 1, ?, ?)
-      ON CONFLICT(pack_key, entry_id) DO UPDATE SET
-        attempts = attempts + 1,
-        correct_count = correct_count + excluded.correct_count,
-        last_seen_at = excluded.last_seen_at
-      ''',
-      <Object?>[
-        entryId,
-        packKey,
-        wasCorrect ? 1 : 0,
-        at.toUtc().toIso8601String(),
-      ],
-    );
+    final seenAt = at.toUtc().toIso8601String();
+    final correct = wasCorrect ? 1 : 0;
+    await _db.transaction((txn) async {
+      final inserted = await txn.insert(
+        'word_progress',
+        <String, Object?>{
+          'entry_id': entryId,
+          'pack_key': packKey,
+          'attempts': 1,
+          'correct_count': correct,
+          'last_seen_at': seenAt,
+        },
+        conflictAlgorithm: ConflictAlgorithm.ignore,
+      );
+      if (inserted != 0) return;
+      await txn.rawUpdate(
+        'UPDATE word_progress SET '
+        'attempts = attempts + 1, '
+        'correct_count = correct_count + ?, '
+        'last_seen_at = ? '
+        'WHERE pack_key = ? AND entry_id = ?',
+        <Object?>[correct, seenAt, packKey, entryId],
+      );
+    });
   }
 
   Future<WordProgress?> get({required String packKey, required String entryId}) async {

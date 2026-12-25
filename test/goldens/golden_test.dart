@@ -21,6 +21,7 @@ import 'package:lexilearn/ui/flashcards/flashcard_controller.dart';
 import 'package:lexilearn/ui/flashcards/flashcards_screen.dart';
 import 'package:lexilearn/ui/home/home_screen.dart';
 import 'package:lexilearn/ui/more/more_screen.dart';
+import 'package:lexilearn/ui/settings/settings_screen.dart';
 import 'package:lexilearn/ui/quiz/quiz_controller.dart';
 import 'package:lexilearn/ui/quiz/quiz_result_screen.dart';
 import 'package:lexilearn/ui/quiz/quiz_screen.dart';
@@ -438,11 +439,19 @@ void main() {
       // be invisible to every check in the suite. That is the whole reason
       // `tool/golden_census.ps1` exists, and it is the reason this image is
       // here.
+      // **And its words come from the derived pack.** `pumpShell` -> More ->
+      // Settings; the Settings screen has the pack list now.
       useAPhone(tester);
       await _setMode(tester, brightness);
       await _seedFavourites(tester, harness.repository);
-      await _openBarDestination(tester, harness.repository, Icons.apps);
-      expect(find.byType(MoreScreen), findsOneWidget);
+      await pumpShell(tester, harness.repository);
+      await tester.tap(find.byIcon(Icons.apps));
+      await tester.pumpAndSettle();
+      await settleDatabase(tester);
+      await tester.tap(find.byKey(const ValueKey<String>('more-settings-row')));
+      await tester.pumpAndSettle();
+      await settleDatabase(tester);
+      expect(find.byType(SettingsScreen), findsOneWidget);
       // **The derived pack is on the page**, so the image is of the state this
       // feature produces and not of the one above.
       expect(find.text('مفضلتي'), findsOneWidget);
@@ -579,9 +588,12 @@ void main() {
       useAPhone(tester);
       await _setMode(tester, brightness);
       await pumpShell(tester, harness.repository);
-      await tester.tap(find.byIcon(Icons.more_vert));
+      // The overflow menu was removed app-wide; the about screen is now reached
+      // from the More page.
+      await tester.tap(find.byIcon(Icons.apps));
       await tester.pumpAndSettle();
-      await tester.tap(find.text(_appInfoMenuLabel));
+      await settleDatabase(tester);
+      await tester.tap(find.byKey(const ValueKey<String>('more-about-row')));
       await tester.pumpAndSettle();
 
       expect(find.byType(AppInfoScreen), findsOneWidget);
@@ -730,11 +742,7 @@ void main() {
   }
 }
 
-/// The overflow menu's app-info entry, as `app_overflow_menu.dart` spells it.
-const String _appInfoMenuLabel = 'معلومات التطبيق';
-
-/// The overflow menu's attribution entry, as `app_overflow_menu.dart` spells
-/// it.
+/// The attribution row's label, as `app_info_screen.dart` spells it.
 ///
 /// **المصادر**, and the wording is the ruling's: the row names the licences and
 /// the credits, and the screen it opens is titled «المصادر والمصادر».
@@ -837,15 +845,21 @@ Future<void> _openDictionaryWord(WidgetTester tester) async {
       reason: 'the result row opens the dictionary word screen');
 }
 
-/// Opens the attribution screen through the overflow menu.
+/// Opens the attribution screen from the about screen, reached from More.
 Future<void> _openAttribution(WidgetTester tester) async {
-  await tester.tap(find.byIcon(Icons.more_vert));
+  await tester.tap(find.byIcon(Icons.apps));
+  await tester.pumpAndSettle();
+  await settleDatabase(tester);
+  await tester.tap(find.byKey(const ValueKey<String>('more-about-row')));
+  await tester.pumpAndSettle();
+  final sources = find.byKey(const ValueKey<String>('about-sources-row'));
+  await tester.ensureVisible(sources);
   await tester.pumpAndSettle();
   await tester.tap(find.text(_attributionMenuLabel));
   await tester.pumpAndSettle();
   await settleDatabase(tester);
   expect(find.byType(AttributionScreen), findsOneWidget,
-      reason: 'the menu opens the dictionary attribution screen');
+      reason: 'the about screen opens the dictionary attribution screen');
 }
 
 /// The quiz's advance button, as `quiz_screen.dart` spells it, on every question

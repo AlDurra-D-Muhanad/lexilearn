@@ -154,6 +154,52 @@ void main() {
     expect(row['examples'], '[]');
   });
 
+  test('a malformed JSON list column degrades to an empty list instead of '
+      'crashing the read path', () async {
+    await dao.insertPack(packNamed('p1', <String>['a']),
+        isBundled: true, importedAt: when);
+
+    for (final malformed in <String>[
+      'not json',
+      '{"a":1}',
+      '"text"',
+      'null',
+      '[1,2]',
+      '["ok",2]',
+    ]) {
+      await db.update(
+        'entries',
+        <String, Object?>{
+          'translations': malformed,
+          'synonyms': malformed,
+          'examples': malformed,
+        },
+        where: 'pack_key = ?',
+        whereArgs: <Object?>['p1'],
+      );
+
+      final entry = (await dao.entriesOf('p1')).single;
+      expect(entry.translations, isEmpty, reason: 'translations = $malformed');
+      expect(entry.synonyms, isEmpty, reason: 'synonyms = $malformed');
+      expect(entry.examples, isEmpty, reason: 'examples = $malformed');
+    }
+
+    await db.update(
+      'entries',
+      <String, Object?>{
+        'translations': '["س","ص"]',
+        'synonyms': '["x"]',
+        'examples': '["y"]',
+      },
+      where: 'pack_key = ?',
+      whereArgs: <Object?>['p1'],
+    );
+    final good = (await dao.entriesOf('p1')).single;
+    expect(good.translations, <String>['س', 'ص']);
+    expect(good.synonyms, <String>['x']);
+    expect(good.examples, <String>['y']);
+  });
+
   test('getPack returns null for an unknown key', () async {
     expect(await dao.getPack('nope'), isNull);
   });

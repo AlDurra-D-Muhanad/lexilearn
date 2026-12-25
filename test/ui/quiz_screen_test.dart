@@ -2,6 +2,7 @@ import 'dart:math';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:lexilearn/data/pack_dao.dart';
 import 'package:lexilearn/data/vocab_repository.dart';
 import 'package:lexilearn/design/design_tokens.dart';
 import 'package:lexilearn/domain/quiz_question.dart';
@@ -18,6 +19,7 @@ import 'package:lexilearn/ui/theme/app_theme.dart';
 import 'package:lexilearn/ui/theme/app_verdict_colors.dart';
 import 'package:provider/provider.dart';
 import 'package:provider/single_child_widget.dart';
+import 'package:sqflite/sqflite.dart' show Database;
 
 import '../helpers/test_env.dart';
 
@@ -73,6 +75,10 @@ const String _advanceToSetup = 'العودة إلى الإعدادات';
 const String _startQuiz = 'ابدأ الاختبار';
 const String _lengthError = 'أدخل رقمًا صحيحًا، مثل 10';
 const String _lengthCap = 'الحد الأقصى 200 سؤال في الجلسة';
+const String _loadFailed = 'تعذّر تحميل الأسئلة.';
+const String _retry = 'إعادة المحاولة';
+const String _back = 'رجوع';
+const String _packsLoadFailed = 'تعذّر قراءة قائمة الحزم.';
 
 /// The results screen's subtitle, as `quiz_result_screen.dart` spells it.
 const String _resultSubtitle = 'أحسنت! لقد أتممت جلسة التعلم بنجاح';
@@ -748,38 +754,35 @@ void main() {
     expect(find.byType(AppSurface), findsWidgets);
   });
 
-  testWidgets('the progress fill is the brand gold in both modes',
+  testWidgets('the progress fill is the mode ink and clears the track contrast',
       (tester) async {
-    await pumpQuiz(tester);
+    // **The fill follows `accentInk`, and the track is visible.** The gold fill
+    // on the light track was 1.95 : 1, below the 3 : 1 non-text minimum, and the
+    // track used to be the card's own surface. Both modes are asserted, and the
+    // contrast is computed from the rendered values rather than restated.
+    LinearProgressIndicator bar(WidgetTester tester) =>
+        tester.widget<LinearProgressIndicator>(
+          find.byType(LinearProgressIndicator),
+        );
 
-    // **The identity changed: the primary is gold, not purple.** The purple
-    // `#885CF6` was the brand primary under Amendment 4; the navy-and-gold
-    // identity replaced it, and the gold is a FILL — which is the one job
-    // `design_tokens.dart` gives it, never body text. The progress fill is a
-    // fill, so it is the gold in both modes.
-    //
-    // The light half is asserted as *two* facts, because a single one would
-    // pass if the theme's primary were anything at all: the fill must be the
-    // gold, and the theme's own primary must be the same gold — so a change
-    // to one without the other goes red.
-    final fill = tester.widget<LinearProgressIndicator>(
-      find.byType(LinearProgressIndicator),
-    );
-    expect(fill.color, AppColors.gold);
-    expect(AppTheme.light().colorScheme.primary, AppColors.gold);
+    for (final brightness in <Brightness>[Brightness.light, Brightness.dark]) {
+      final isDark = brightness == Brightness.dark;
+      await tester.pumpWidget(
+        _QuizApp(controller: controller, brightness: brightness),
+      );
+      await settleDatabase(tester);
 
-    await tester.pumpWidget(
-      _QuizApp(controller: controller, brightness: Brightness.dark),
-    );
-    await settleDatabase(tester);
-
-    expect(
-      tester.widget<LinearProgressIndicator>(
-        find.byType(LinearProgressIndicator),
-      ).color,
-      AppColors.gold,
-    );
-    expect(AppColors.gold, const Color(0xFFF3AC43));
+      final fill = bar(tester);
+      final track = isDark ? AppColors.borderDark : AppColors.borderLight;
+      expect(fill.backgroundColor, track, reason: '$brightness track');
+      expect(fill.valueColor?.value, AppColors.accentInk(isDark),
+          reason: '$brightness fill');
+      expect(fill.color, isNull,
+          reason: 'a single fill colour would ignore `valueColor`');
+      expect(contrastRatio(fill.valueColor!.value!, track),
+          greaterThanOrEqualTo(3.0),
+          reason: '$brightness fill against its track');
+    }
   });
 
   testWidgets('the quiz screen survives a dark theme', (tester) async {
@@ -1046,6 +1049,97 @@ void main() {
         reason: 're-picking the active pack reported a pack switch');
   });
 
+  testWidgets(
+      'starting after picking a pack uses the picked pack, even when the '
+      'host never echoes the new key', (tester) async {
+    // A host that only records `onPackSelected` and leaves `packKey` at its
+    // old value — the exact situation that made `_start` read a stale key and
+    // quiz a different pack from the one the picker and the cap named.
+    final two = twoPacks;
+    final selected = <String>[];
+    await tester.pumpWidget(_SetupApp(
+      repository: two.repository,
+      selected: selected,
+      settings: createAppSettings(two.repository),
+      echo: false,
+    ));
+    await settleDatabase(tester);
+
+    await _tap(tester, find.byType(DropdownButton<String>));
+    await _tap(tester, find.text(_secondTitle).last);
+    expect(selected, <String>['q']);
+    expect(inPicker(_secondTitle), findsOneWidget);
+    expect(find.textContaining(_packCap(_secondEntries)), findsOneWidget,
+        reason: 'the cap line follows the picked pack, not the stale key');
+
+    await tester.enterText(find.byType(TextField), '2');
+    await _tap(tester, find.widgetWithText(FilledButton, _startQuiz));
+
+    final pushed = controllerOf(tester);
+    expect(pushed.packKey, 'q',
+        reason: 'the quiz must draw from the pack the picker is showing');
+    expect(pushed.questionCount, 2);
+    expect(_secondPack.entries.map((entry) => entry.term),
+        contains(pushed.question!.answer.term),
+        reason: 'the question is drawn from the picked pack\'s words');
+  });
+
+  testWidgets('the echoed pick starts a quiz from the chosen pack',
+      (tester) async {
+    final two = twoPacks;
+    final selected = <String>[];
+    await tester.pumpWidget(_SetupApp(
+      repository: two.repository,
+      selected: selected,
+      settings: createAppSettings(two.repository),
+    ));
+    await settleDatabase(tester);
+
+    await _tap(tester, find.byType(DropdownButton<String>));
+    await _tap(tester, find.text(_secondTitle).last);
+    expect(selected, <String>['q']);
+    expect(inPicker(_secondTitle), findsOneWidget);
+    expect(find.text(_secondTitle), findsNWidgets(2));
+
+    await tester.enterText(find.byType(TextField), '2');
+    await _tap(tester, find.widgetWithText(FilledButton, _startQuiz));
+
+    final pushed = controllerOf(tester);
+    expect(pushed.packKey, 'q');
+    expect(pushed.questionCount, 2);
+    expect(_secondPack.entries.map((entry) => entry.term),
+        contains(pushed.question!.answer.term));
+  });
+
+  testWidgets('an external active-pack change realigns the picker',
+      (tester) async {
+    final two = twoPacks;
+    final selected = <String>[];
+    final hostKey = GlobalKey<_SetupHostState>();
+    await tester.pumpWidget(_SetupApp(
+      repository: two.repository,
+      selected: selected,
+      settings: createAppSettings(two.repository),
+      hostKey: hostKey,
+    ));
+    await settleDatabase(tester);
+
+    await _tap(tester, find.byType(DropdownButton<String>));
+    await _tap(tester, find.text(_secondTitle).last);
+    expect(inPicker(_secondTitle), findsOneWidget);
+    expect(selected, <String>['q']);
+
+    // The shell changes the active pack to something other than the local
+    // pick: the picker follows the key it is handed.
+    hostKey.currentState!.setPackKey('p');
+    await tester.pumpAndSettle();
+    await settleDatabase(tester);
+
+    expect(inPicker(_packTitle), findsOneWidget);
+    expect(inPicker(_secondTitle), findsNothing);
+    expect(find.text(_packTitle), findsNWidgets(2));
+  });
+
   testWidgets('the Home tab does not build the quiz screen', (tester) async {
     // The committed golden renders the Home tab alone, and the shell builds one
     // destination at a time. This is what keeps that PNG valid across this task.
@@ -1053,6 +1147,124 @@ void main() {
 
     expect(find.byType(HomeScreen), findsOneWidget);
     expect(find.byType(QuizSetupScreen), findsNothing);
+  });
+
+  testWidgets('a failed start shows an error with retry, not a loading line',
+      (tester) async {
+    final repository = _FlakyReadRepository(harness.database)
+      ..entriesFailures = 1;
+    final failing = QuizController(
+      repository: repository,
+      packKey: 'p',
+      questionCount: 2,
+      random: Random(4),
+    );
+    addTearDown(failing.dispose);
+    await tester.runAsync(failing.start);
+    expect(failing.startError, isNotNull);
+
+    await tester.pumpWidget(_QuizApp(controller: failing));
+    await settleDatabase(tester);
+
+    expect(find.text(_loadFailed), findsOneWidget);
+    expect(find.text('جارٍ التحميل…'), findsNothing);
+    expect(find.byType(CircularProgressIndicator), findsNothing);
+    final retry = find.widgetWithText(FilledButton, _retry);
+    expect(retry, findsOneWidget);
+    expect(find.widgetWithText(TextButton, _back), findsOneWidget);
+
+    await _tap(tester, retry);
+    await settleDatabase(tester);
+
+    expect(failing.startError, isNull);
+    expect(find.text(_loadFailed), findsNothing);
+    expect(find.text('1 / 2'), findsOneWidget);
+    expect(find.widgetWithText(FilledButton, _next), findsOneWidget);
+  });
+
+  testWidgets('the error screen back action leaves the quiz route',
+      (tester) async {
+    final repository = _FlakyReadRepository(harness.database)
+      ..entriesFailures = 1;
+    final failing = QuizController(
+      repository: repository,
+      packKey: 'p',
+      questionCount: 2,
+      random: Random(4),
+    );
+    addTearDown(failing.dispose);
+    await tester.runAsync(failing.start);
+
+    await tester.pumpWidget(
+      ChangeNotifierProvider<QuizController>.value(
+        value: failing,
+        child: MaterialApp(
+          theme: AppTheme.light(),
+          builder: (context, child) =>
+              Directionality(textDirection: TextDirection.rtl, child: child!),
+          home: Builder(
+            builder: (context) => Scaffold(
+              body: Center(
+                child: ElevatedButton(
+                  onPressed: () => Navigator.of(context).push(
+                    MaterialPageRoute<void>(
+                      builder: (_) => const QuizScreen(),
+                    ),
+                  ),
+                  child: const Text('open'),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.tap(find.text('open'));
+    await tester.pumpAndSettle();
+    expect(find.text(_loadFailed), findsOneWidget);
+
+    await tester.tap(find.widgetWithText(TextButton, _back));
+    await tester.pumpAndSettle();
+
+    expect(find.byType(QuizScreen), findsNothing);
+    expect(find.text('open'), findsOneWidget);
+  });
+
+  testWidgets('a failed pack list read shows a readable error and blocks start',
+      (tester) async {
+    final repository = _FlakyReadRepository(harness.database)
+      ..packFailures = 1;
+    await tester.pumpWidget(_SetupApp(
+      repository: repository,
+      selected: <String>[],
+      settings: createAppSettings(repository),
+    ));
+    await settleDatabase(tester);
+
+    expect(find.text(_packsLoadFailed), findsOneWidget);
+    expect(find.widgetWithText(TextButton, _retry), findsOneWidget);
+    expect(find.byType(DropdownButtonFormField<String>), findsNothing);
+
+    final start = find.widgetWithText(FilledButton, _startQuiz);
+    expect(tester.widget<FilledButton>(start).onPressed, isNull,
+        reason: 'there is no resolved pack to quiz');
+    await tester.tap(start);
+    await settleDatabase(tester);
+    expect(find.byType(QuizScreen), findsNothing);
+
+    await _tap(tester, find.widgetWithText(TextButton, _retry));
+    await settleDatabase(tester);
+
+    expect(find.text(_packsLoadFailed), findsNothing);
+    expect(find.byType(DropdownButtonFormField<String>), findsOneWidget);
+    expect(tester.widget<FilledButton>(start).onPressed, isNotNull,
+        reason: 'the retry delivered the pack list');
+
+    await tester.enterText(find.byType(TextField), '2');
+    await _tap(tester, start);
+    final pushed = controllerOf(tester);
+    expect(pushed.packKey, 'p');
+    expect(pushed.questionCount, 2);
   });
 }
 
@@ -1069,6 +1281,8 @@ class _SetupApp extends StatelessWidget {
     required this.repository,
     required this.selected,
     required this.settings,
+    this.echo = true,
+    this.hostKey,
   });
 
   final VocabRepository repository;
@@ -1076,10 +1290,18 @@ class _SetupApp extends StatelessWidget {
   /// Every pack key the screen reported, in order.
   final List<String> selected;
 
-  /// The theme/launcher seams `LexiLearnApp` would have installed.
-  /// `QuizSetupScreen` carries the app's overflow menu in its `AppBar`, which
-  /// reads both — see `appSeamProviders` in `test/helpers/test_env.dart`.
+  /// The theme/launcher seams `LexiLearnApp` installs above its `MaterialApp`;
+  /// this stand-in supplies them — see `appSeamProviders` in
+  /// `test/helpers/test_env.dart`.
   final AppSettingsController settings;
+
+  /// Whether the stand-in host rebuilds the screen with the pack key the
+  /// screen reported, as `HomeShell` does. False models a host that only
+  /// records the callback.
+  final bool echo;
+
+  /// Lets a test drive the host's active pack from outside the screen.
+  final GlobalKey<_SetupHostState>? hostKey;
 
   @override
   Widget build(BuildContext context) {
@@ -1093,16 +1315,17 @@ class _SetupApp extends StatelessWidget {
         darkTheme: AppTheme.dark(),
         builder: (context, child) =>
             Directionality(textDirection: TextDirection.rtl, child: child!),
-        home: _SetupHost(selected: selected),
+        home: _SetupHost(key: hostKey, selected: selected, echo: echo),
       ),
     );
   }
 }
 
 class _SetupHost extends StatefulWidget {
-  const _SetupHost({required this.selected});
+  const _SetupHost({super.key, required this.selected, this.echo = true});
 
   final List<String> selected;
+  final bool echo;
 
   @override
   State<_SetupHost> createState() => _SetupHostState();
@@ -1119,6 +1342,10 @@ class _SetupHostState extends State<_SetupHost> {
   /// pack key is an identifier and the pill is in front of the user.
   String get _packName => _packKey == 'p' ? _packTitle : _secondTitle;
 
+  /// Hands the screen a new active pack from outside, as the shell does when
+  /// the active pack changes for a reason other than this screen's picker.
+  void setPackKey(String packKey) => setState(() => _packKey = packKey);
+
   @override
   Widget build(BuildContext context) {
     return QuizSetupScreen(
@@ -1126,7 +1353,7 @@ class _SetupHostState extends State<_SetupHost> {
       packTitle: _packName,
       onPackSelected: (packKey) {
         widget.selected.add(packKey);
-        setState(() => _packKey = packKey);
+        if (widget.echo) setState(() => _packKey = packKey);
       },
     );
   }
@@ -1185,6 +1412,32 @@ class _QuizApp extends StatelessWidget {
         home: const QuizScreen(),
       ),
     );
+  }
+}
+
+/// A repository whose pack-list or entry reads fail a chosen number of times.
+class _FlakyReadRepository extends VocabRepository {
+  _FlakyReadRepository(Database database) : super(database: database);
+
+  int packFailures = 0;
+  int entriesFailures = 0;
+
+  @override
+  Future<List<PackSummary>> packs() async {
+    if (packFailures > 0) {
+      packFailures--;
+      throw StateError('pack list read failed');
+    }
+    return super.packs();
+  }
+
+  @override
+  Future<List<VocabEntry>> entries(String packKey) async {
+    if (entriesFailures > 0) {
+      entriesFailures--;
+      throw StateError('entries read failed');
+    }
+    return super.entries(packKey);
   }
 }
 

@@ -89,6 +89,16 @@ void main() {
       expect(id.length, 'mine:word-'.length + 6);
     });
 
+    test('distinct terms can share the readable slug and digest pair', () {
+      // A 24-bit digest can collide. The pair is pinned so the collision test
+      // in `test/data/custom_dictionary_test.dart` exercises a real collision
+      // rather than a hypothetical one.
+      expect(customEntryId('alpha}@~'), 'mine:alpha-594be8');
+      expect(customEntryId('alpha/%_'), 'mine:alpha-594be8');
+      expect(normaliseCustomTerm('alpha}@~'),
+          isNot(normaliseCustomTerm('alpha/%_')));
+    });
+
     test('an empty term still produces a well-formed id', () {
       // The screen refuses an empty word before this is reached; the function
       // itself must not produce `mine:-`.

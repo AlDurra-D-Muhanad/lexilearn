@@ -1,6 +1,8 @@
 // ignore: depend_on_referenced_packages
 import 'package:meta/meta.dart';
 
+import 'pack_codec.dart';
+
 /// One vocabulary pair: an English term and its Arabic translations.
 @immutable
 class VocabEntry {
@@ -56,20 +58,72 @@ class VocabEntry {
         if (examples.isNotEmpty) 'examples': examples,
       };
 
-  static VocabEntry fromJson(Map<String, Object?> json) => VocabEntry(
-        id: json['id'] as String,
-        term: json['term'] as String,
-        translations: (json['translations'] as List<dynamic>).cast<String>(),
-        note: (json['note'] as String?) ?? '',
-        phonetic: (json['phonetic'] as String?) ?? '',
-        partOfSpeech: (json['partOfSpeech'] as String?) ?? '',
-        synonyms: _stringList(json['synonyms']),
-        examples: _stringList(json['examples']),
-      );
+  /// Parses one entry from decoded JSON.
+  ///
+  /// **Every failure is a [PackDecodeException].** The previous version used
+  /// raw casts and a lazy `.cast<String>()`, so a malformed field threw a
+  /// `TypeError` here or, worse, later inside `insertPack`. Lists are copied
+  /// eagerly so no lazy view of the decoded JSON escapes.
+  static VocabEntry fromJson(Map<String, Object?> json) {
+    final id = json['id'];
+    if (id is! String || id.trim().isEmpty) {
+      throw const PackDecodeException('An entry is missing a non-empty "id".');
+    }
+    final term = json['term'];
+    if (term is! String || term.trim().isEmpty) {
+      throw const PackDecodeException('An entry is missing a non-empty "term".');
+    }
+    final rawTranslations = json['translations'];
+    if (rawTranslations is! List || rawTranslations.isEmpty) {
+      throw const PackDecodeException(
+          'An entry must have a non-empty "translations" list.');
+    }
+    final translations = <String>[];
+    for (final value in rawTranslations) {
+      if (value is! String) {
+        throw const PackDecodeException('An entry has a non-string translation.');
+      }
+      if (value.trim().isEmpty) {
+        throw const PackDecodeException('An entry has an empty translation.');
+      }
+      translations.add(value);
+    }
+    return VocabEntry(
+      id: id,
+      term: term,
+      translations: List<String>.unmodifiable(translations),
+      note: _optionalString(json, 'note'),
+      phonetic: _optionalString(json, 'phonetic'),
+      partOfSpeech: _optionalString(json, 'partOfSpeech'),
+      synonyms: _stringList(json, 'synonyms'),
+      examples: _stringList(json, 'examples'),
+    );
+  }
 
-  static List<String> _stringList(Object? value) => value is List
-      ? value.cast<String>()
-      : const <String>[];
+  static String _optionalString(Map<String, Object?> json, String key) {
+    final value = json[key];
+    if (value == null) return '';
+    if (value is! String) {
+      throw PackDecodeException('An entry has a non-string "$key".');
+    }
+    return value;
+  }
+
+  static List<String> _stringList(Map<String, Object?> json, String key) {
+    final value = json[key];
+    if (value == null) return const <String>[];
+    if (value is! List) {
+      throw PackDecodeException('An entry has a non-list "$key".');
+    }
+    final result = <String>[];
+    for (final item in value) {
+      if (item is! String) {
+        throw PackDecodeException('An entry has a non-string item in "$key".');
+      }
+      result.add(item);
+    }
+    return List<String>.unmodifiable(result);
+  }
 
   VocabEntry copyWith({
     String? id,

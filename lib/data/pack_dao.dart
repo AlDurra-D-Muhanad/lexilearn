@@ -142,9 +142,12 @@ class PackDao {
     await (executor ?? _db).insert(
       'entries',
       _entryRow(packKey, entry, sortIndex),
-      // Safe for the reason `insertPack`'s comment gives: `entries` is a child
-      // of `packs`, and nothing cascades from it.
-      conflictAlgorithm: ConflictAlgorithm.replace,
+      // `entries` is a child of `packs`, so a replace here cannot cascade to
+      // favourites or progress; but a replace by primary key would silently
+      // overwrite a word whose id collided. Abort instead, so a collision is
+      // loud; `VocabRepository.addCustomWord` resolves collisions before it
+      // gets here.
+      conflictAlgorithm: ConflictAlgorithm.abort,
     );
   }
 
@@ -414,8 +417,7 @@ class PackDao {
         .map((row) => VocabEntry(
               id: row['entry_id']! as String,
               term: row['term']! as String,
-              translations: (jsonDecode(row['translations']! as String) as List<dynamic>)
-                  .cast<String>(),
+              translations: _decodeStringList(row['translations']),
               note: (row['note'] as String?) ?? '',
               phonetic: (row['phonetic'] as String?) ?? '',
               partOfSpeech: (row['part_of_speech'] as String?) ?? '',
@@ -435,8 +437,18 @@ class PackDao {
 }
 
 /// Reads a JSON-encoded string column. `"[]"` decodes to an empty list, and a
-/// null or malformed column degrades to empty rather than crashing the read
-/// path, which is the same tolerance `VocabEntry.fromJson` applies.
-List<String> _decodeStringList(Object? column) => column is String
-    ? (jsonDecode(column) as List<dynamic>).cast<String>()
-    : const <String>[];
+/// null, non-string, malformed or wrongly-shaped column degrades to empty
+/// rather than crashing the read path, which is the same tolerance
+/// `VocabEntry.fromJson` applies.
+List<String> _decodeStringList(Object? column) {
+  if (column is! String) return const <String>[];
+  final Object? decoded;
+  try {
+    decoded = jsonDecode(column);
+  } on FormatException {
+    return const <String>[];
+  }
+  if (decoded is! List) return const <String>[];
+  if (decoded.any((value) => value is! String)) return const <String>[];
+  return decoded.cast<String>();
+}

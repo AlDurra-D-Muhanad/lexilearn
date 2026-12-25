@@ -99,12 +99,19 @@ Future<void> _unsave(
           isFavorite: false,
         ));
 
-/// Goes to the More screen and picks the derived pack out of the list.
+/// Goes to the More screen, opens Settings, and picks the derived pack out of
+/// the list — then pops back to More so the bottom bar is reachable again.
 ///
 /// **Through the real screen, because "the derived pack must be selectable
 /// like any other" is a claim about the app and not about the repository.**
+/// The pack list moved from More to Settings when the three-dot menu's entries
+/// were folded into More, so the tap path gained one step.
 Future<void> _chooseTheDerivedPack(WidgetTester tester) async {
   await tester.tap(find.byIcon(Icons.apps));
+  await tester.pumpAndSettle();
+  await settleDatabase(tester);
+
+  await tester.tap(find.byKey(const ValueKey<String>('more-settings-row')));
   await tester.pumpAndSettle();
   await settleDatabase(tester);
 
@@ -116,9 +123,17 @@ Future<void> _chooseTheDerivedPack(WidgetTester tester) async {
   await tester.tap(row);
   await tester.pumpAndSettle();
   await settleDatabase(tester);
+
+  // **Not `tester.pageBack()`**: that helper finds the button by its English
+  // tooltip `'Back'`, and the app now resolves Arabic (`LexiLearnApp` installs
+  // `flutter_localizations`), so the tooltip is `رجوع`. The widget type is
+  // the same whatever language the framework's own chrome speaks.
+  await tester.tap(find.byType(BackButton));
+  await tester.pumpAndSettle();
+  await settleDatabase(tester);
 }
 
-/// The derived pack's own row on the More screen.
+/// The derived pack's own row on the Settings screen.
 ///
 /// **The row, not the page.** The row is the `AppSurface` the pack's title
 /// sits in, and everything asserted about this pack has to be scoped to it —
@@ -150,6 +165,12 @@ void main() {
     await settleDatabase(tester);
 
     expect(find.byType(MoreScreen), findsOneWidget);
+    // The pack list lives on Settings now: the three-dot menu's entries were
+    // folded into More, with pack management inside Settings.
+    await tester.tap(find.byKey(const ValueKey<String>('more-settings-row')));
+    await tester.pumpAndSettle();
+    await settleDatabase(tester);
+
     expect(find.text(_derivedTitle), findsOneWidget);
     // **Its own chip, and not the bundled one.** The two integrated packs are
     // the ones the user called «المدمجتين»; this one is a new pack the user
@@ -183,6 +204,9 @@ void main() {
 
     await pumpShell(tester, harness.repository);
     await tester.tap(find.byIcon(Icons.apps));
+    await tester.pumpAndSettle();
+    await settleDatabase(tester);
+    await tester.tap(find.byKey(const ValueKey<String>('more-settings-row')));
     await tester.pumpAndSettle();
     await settleDatabase(tester);
 

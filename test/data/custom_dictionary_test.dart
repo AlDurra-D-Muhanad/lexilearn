@@ -219,6 +219,35 @@ void main() {
       );
       expect((await repository.packs()).single.entryCount, 2);
     });
+
+    test('two different terms with the same slug and digest both save, and '
+        'the earlier word keeps its id', () async {
+      // `alpha}@~` and `alpha/%_` both normalise to slug `alpha` with digest
+      // `594be8`; only the suffix keeps the second from replacing the first.
+      final first = await repository.addCustomWord(
+        term: 'alpha}@~',
+        meaning: 'الأول',
+      );
+      final second = await repository.addCustomWord(
+        term: 'alpha/%_',
+        meaning: 'الثاني',
+      );
+
+      expect(first.id, 'mine:alpha-594be8');
+      expect(second.id, 'mine:alpha-594be8-2');
+
+      final words = await repository.customWords();
+      expect(words.map((entry) => entry.id), <String>[
+        'mine:alpha-594be8',
+        'mine:alpha-594be8-2',
+      ]);
+      expect(words.first.term, 'alpha}@~');
+      expect(words.first.translations, <String>['الأول'],
+          reason: 'the earlier word was not overwritten by the second');
+      expect(words.last.term, 'alpha/%_');
+      expect(words.last.translations, <String>['الثاني']);
+      expect((await repository.packs()).single.entryCount, 2);
+    });
   });
 
   group('deleting a word', () {

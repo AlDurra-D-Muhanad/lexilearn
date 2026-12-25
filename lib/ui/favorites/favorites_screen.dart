@@ -189,6 +189,10 @@ class _FavoritesScreenState extends State<FavoritesScreen> {
     // word falls back to the empty state* and *leaves another pack's favourite
     // alone*. A screen that removed the row locally instead would have passed the
     // two that never press remove.
+    //
+    // A route popped while the write was in flight has nothing left to reload;
+    // the guard also keeps the dead state from touching the repository at all.
+    if (!mounted) return;
     await _load();
   }
 
@@ -272,15 +276,32 @@ class _FavoritesScreenState extends State<FavoritesScreen> {
 
     // A failure that did not blank the list sits beside the data it did not
     // blank, rather than replacing it.
-    return ListView.separated(
-      padding: const EdgeInsets.all(AppSpacing.m),
-      itemCount: _entries.length,
-      separatorBuilder: (_, _) => const SizedBox(height: AppSpacing.s),
-      itemBuilder: (context, index) => _FavoritesRow(
-        entry: _entries[index],
-        onOpen: widget.onOpenWord,
-        onRequestRemove: (entry) => setState(() => _removing = entry),
-      ),
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: <Widget>[
+        if (_failed)
+          _ReloadFailureBanner(
+            onRetry: () {
+              setState(() {
+                _isLoading = true;
+                _failed = false;
+              });
+              unawaited(_load());
+            },
+          ),
+        Expanded(
+          child: ListView.separated(
+            padding: const EdgeInsets.all(AppSpacing.m),
+            itemCount: _entries.length,
+            separatorBuilder: (_, _) => const SizedBox(height: AppSpacing.s),
+            itemBuilder: (context, index) => _FavoritesRow(
+              entry: _entries[index],
+              onOpen: widget.onOpenWord,
+              onRequestRemove: (entry) => setState(() => _removing = entry),
+            ),
+          ),
+        ),
+      ],
     );
   }
 }
@@ -310,17 +331,22 @@ class _FavoritesRow extends StatelessWidget {
         isDark ? AppColors.textSecondaryDark : AppColors.textSecondaryLight;
 
     return AppSurface(
-      padding: const EdgeInsets.all(AppSpacing.m),
+      // Zero outer padding: the row's padding and the heart's own inset are
+      // inside their controls, so the pressed wash covers the whole tappable
+      // box instead of stopping at an inset text column.
+      padding: EdgeInsets.zero,
       child: Row(
         children: <Widget>[
           Expanded(
             child: InkWell(
               onTap: () => onOpen(entry),
-              // The card's own radius, so the ink follows the surface rather than
-              // the row inside it.
-              borderRadius: BorderRadius.circular(AppRadii.md),
+              // The card's own radius, so the ink follows the surface rather
+              // than the row inside it.
+              customBorder: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(AppRadii.md),
+              ),
               child: Padding(
-                padding: const EdgeInsets.symmetric(vertical: AppSpacing.xs),
+                padding: const EdgeInsets.all(AppSpacing.m),
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   mainAxisSize: MainAxisSize.min,
@@ -359,13 +385,17 @@ class _FavoritesRow extends StatelessWidget {
               ),
             ),
           ),
-          const SizedBox(width: AppSpacing.s),
-          FavoriteButton(
-            // Every word on this screen is a favourite — that is what the screen
-            // is — so the heart is always filled and amber, and its tap asks
-            // whether to empty it.
-            isFavorite: true,
-            onPressed: () => onRequestRemove(entry),
+          // The heart sits outside the row's ink so tapping it asks to remove
+          // the word instead of opening it.
+          Padding(
+            padding: const EdgeInsetsDirectional.only(end: AppSpacing.xs),
+            child: FavoriteButton(
+              // Every word on this screen is a favourite — that is what the
+              // screen is — so the heart is always filled and amber, and its
+              // tap asks whether to empty it.
+              isFavorite: true,
+              onPressed: () => onRequestRemove(entry),
+            ),
           ),
         ],
       ),
@@ -454,6 +484,63 @@ class _ConfirmLayer extends StatelessWidget {
           ),
         ),
       ],
+    );
+  }
+}
+
+/// A compact "could not reload" notice shown above a list that is still
+/// populated.
+///
+/// The full-page [_Notice] is for a read that left nothing behind; this one
+/// keeps the saved words on screen and offers the same retry without taking
+/// their place.
+class _ReloadFailureBanner extends StatelessWidget {
+  const _ReloadFailureBanner({required this.onRetry});
+
+  final VoidCallback onRetry;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final isDark = theme.brightness == Brightness.dark;
+    final secondary =
+        isDark ? AppColors.textSecondaryDark : AppColors.textSecondaryLight;
+
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(
+        AppSpacing.m,
+        AppSpacing.m,
+        AppSpacing.m,
+        0,
+      ),
+      child: AppSurface(
+        padding: const EdgeInsetsDirectional.only(
+          start: AppSpacing.m,
+          top: AppSpacing.xs,
+          bottom: AppSpacing.xs,
+          end: AppSpacing.s,
+        ),
+        child: Row(
+          children: <Widget>[
+            Icon(
+              Icons.error_outline_rounded,
+              size: 20,
+              color: theme.colorScheme.error,
+            ),
+            const SizedBox(width: AppSpacing.s),
+            Expanded(
+              child: Text(
+                _loadFailed,
+                style: theme.textTheme.bodySmall?.copyWith(color: secondary),
+              ),
+            ),
+            TextButton(
+              onPressed: onRetry,
+              child: const Text(_retry),
+            ),
+          ],
+        ),
+      ),
     );
   }
 }

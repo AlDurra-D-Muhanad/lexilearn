@@ -1,6 +1,7 @@
 import 'dart:math';
 
 import 'package:flutter/foundation.dart';
+import 'package:lexilearn/core/clock.dart';
 import 'package:lexilearn/data/vocab_repository.dart';
 import 'package:lexilearn/domain/quiz_generator.dart';
 import 'package:lexilearn/domain/vocab_entry.dart';
@@ -36,6 +37,7 @@ class FlashcardController extends ChangeNotifier {
     required int cardCount,
     this.random,
     this.entries,
+    this.clock,
   })  // Clamped in the initialiser rather than named [cardCount], so it cannot
         // be changed after the fact and `progress` cannot divide by zero. Same
         // rule and same reason as `QuizController._questionCount`: a deck
@@ -81,8 +83,39 @@ class FlashcardController extends ChangeNotifier {
   /// itself, which is what makes this controller usable on its own.
   final List<VocabEntry>? entries;
 
+  /// The clock the token-bearing debounce reads, or `null` for the wall clock.
+  ///
+  /// Injected for the same reason as [random]: a test that pins the debounce
+  /// window needs to move time deliberately rather than sleep through it.
+  final Clock? clock;
+
+  /// How long after a token-bearing answer a second token-bearing answer is
+  /// treated as the tail of a double tap rather than a new answer.
+  ///
+  /// **Only token-bearing answers are debounced**, so a programmatic caller
+  /// (and every existing controller test) that has no per-deal token can still
+  /// answer card after card as fast as it likes. The token is what recognises a
+  /// tap aimed at a card that has already been consumed; the short window
+  /// catches the same double tap when the second tap lands after the widget
+  /// rebuilt and therefore carries the *new* deal's token.
+  static const Duration answerDebounce = Duration(milliseconds: 350);
+
   /// How many cards this deck deals. Clamped, and never re-read.
   final int _cardCount;
+
+  /// The identity of the card currently dealt.
+  ///
+  /// Incremented on every deal — [start] and each [answer] — so a caller can
+  /// capture it when it draws a card and hand it back with the tap. A tap that
+  /// arrives carrying a token other than [dealToken] belongs to a card already
+  /// consumed (the same-frame half of a double tap) and is ignored.
+  int _dealToken = 0;
+
+  /// The identity of the card currently dealt. See [_dealToken].
+  int get dealToken => _dealToken;
+
+  /// When the last token-bearing answer was accepted, for [answerDebounce].
+  DateTime? _lastTokenAnswerAt;
 
   QuizGenerator? _generator;
   VocabEntry? _current;
@@ -163,6 +196,8 @@ class FlashcardController extends ChangeNotifier {
     _started = true;
     _current = generator.canGenerate ? generator.next()?.answer : null;
     _revealed = false;
+    _dealToken++;
+    _lastTokenAnswerAt = null;
     _notifyIfAlive();
   }
 
@@ -203,13 +238,27 @@ class FlashcardController extends ChangeNotifier {
   /// a **per-deal token plus a debounce**: identity, not a lock, so the second tap
   /// is recognised as belonging to a card already consumed rather than refused as
   /// arriving too soon.
-  Future<void> answer({required bool knewIt}) async {
+  Future<void> answer({required bool knewIt, int? token}) async {
     final card = _current;
     if (card == null) return;
+
+    // A token-bearing tap is identified by the deal it was drawn for. The
+    // same-frame double tap still carries the old deal's token and is turned
+    // away on identity alone; the slide that arrives just after the rebuild
+    // carries the new token and is caught by the short debounce window. See
+    // [answerDebounce] for why a plain in-flight lock is deliberately not used.
+    if (token != null) {
+      if (token != _dealToken) return;
+      final now = (clock ?? DateTime.now)();
+      final last = _lastTokenAnswerAt;
+      if (last != null && now.difference(last) < answerDebounce) return;
+      _lastTokenAnswerAt = now;
+    }
 
     _seen++;
     if (knewIt) _known++;
     _revealed = false;
+    _dealToken++;
     if (_seen >= _cardCount) {
       _current = null;
     } else {

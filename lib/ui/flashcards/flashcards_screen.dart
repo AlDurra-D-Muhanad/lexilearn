@@ -6,7 +6,6 @@ import 'package:lexilearn/data/vocab_repository.dart';
 import 'package:lexilearn/design/design_tokens.dart';
 import 'package:lexilearn/domain/vocab_entry.dart';
 import 'package:lexilearn/ui/home_shell.dart';
-import 'package:lexilearn/ui/settings/app_overflow_menu.dart';
 import 'package:lexilearn/ui/theme/app_surface.dart';
 import 'package:lexilearn/ui/wallpaper/nature_photo.dart';
 import 'package:lexilearn/ui/wallpaper/nature_rotation.dart';
@@ -41,6 +40,8 @@ const _swipeHint = 'السحب للتالي';
 const _finished = 'انتهت الجلسة';
 const _emptyPack = 'لا توجد بطاقات بعد';
 const _emptyPackSupporting = 'أضف كلمات إلى حزمتك لتبدأ البطاقات.';
+const _loadFailed = 'تعذّر تحميل البطاقات.';
+const _retry = 'إعادة المحاولة';
 
 /// How many cards a deck deals, whatever the pack holds.
 ///
@@ -191,6 +192,18 @@ class _DeckOwnerState extends State<_DeckOwner> {
   /// loading state. See [_DeckBody]'s three cases.
   FlashcardController? _controller;
 
+  /// Whether a load is in flight. Starts true because [initState] fires one.
+  bool _isLoading = true;
+
+  /// Whether the last load failed, so the screen shows a retry notice rather
+  /// than loading for ever.
+  bool _failed = false;
+
+  /// The identity of the most recent load. A pack switch clears the old deck
+  /// synchronously and starts a new load; a completion from an earlier load is
+  /// dropped even if its pack key somehow matches again.
+  int _loadGeneration = 0;
+
   /// **Every controller this state has created, including one it is done with.**
   ///
   /// **Disposed only in [dispose], never when it is replaced, and that is a fix
@@ -237,30 +250,71 @@ class _DeckOwnerState extends State<_DeckOwner> {
   /// had completed. Halving the reads is what fixed it.
   Future<void> _load(String packKey) async {
     final repository = context.read<VocabRepository>();
-    // An empty key is the shell's start-up window, not a missing pack: asking
-    // about it would answer "no such pack" and turn a normal frame into an error
-    // state. The same short-circuit `VocabRepository.favorites` makes.
-    final entries =
-        packKey.isEmpty ? const <VocabEntry>[] : await repository.entries(packKey);
+    final generation = ++_loadGeneration;
+    // **Clear the previous deck before the read starts.** Otherwise a pack
+    // switch shows the old pack's cards under the new pack's badge and title
+    // until the new read answers — the state [_DeckBody]'s loading notice exists
+    // to prevent. Skipped on the first call (from initState), where the fields
+    // already start in the loading state and calling setState would be noise.
+    if (_controller != null || _failed || !_isLoading) {
+      setState(() {
+        _controller = null;
+        _failed = false;
+        _isLoading = true;
+      });
+    }
+    try {
+      // An empty key is the shell's start-up window, not a missing pack: asking
+      // about it would answer "no such pack" and turn a normal frame into an
+      // error state. The same short-circuit `VocabRepository.favorites` makes.
+      final entries = packKey.isEmpty
+          ? const <VocabEntry>[]
+          : await repository.entries(packKey);
 
-    // Two pack switches in quick succession race here; only the last one wins.
-    if (!mounted || widget.packKey != packKey) return;
-    final controller = FlashcardController(
-      repository: repository,
-      packKey: packKey,
-      cardCount: min(entries.length, _deckSize),
-      // **The words this read just returned, handed straight in.** Without this
-      // `start()` would read the same pack a second time, and this screen's whole
-      // cost is that round trip: a `testWidgets` body drives the real event loop
-      // only through `runAsync`, so a second read is another wait for every test
-      // that reaches this screen and another chance for one to still be in flight
-      // when a test ends.
-      entries: entries,
-    );
-    // Parked before it is started, so nothing can slip between the two.
-    _created.add(controller);
-    setState(() => _controller = controller);
-    unawaited(controller.start());
+      // Two pack switches in quick succession race here; only the last one wins.
+      if (!mounted ||
+          widget.packKey != packKey ||
+          generation != _loadGeneration) {
+        return;
+      }
+      final controller = FlashcardController(
+        repository: repository,
+        packKey: packKey,
+        cardCount: min(entries.length, _deckSize),
+        // **The words this read just returned, handed straight in.** Without
+        // this `start()` would read the same pack a second time, and this
+        // screen's whole cost is that round trip: a `testWidgets` body drives
+        // the real event loop only through `runAsync`, so a second read is
+        // another wait for every test that reaches this screen and another
+        // chance for one to still be in flight when a test ends.
+        entries: entries,
+      );
+      // Parked before it is started, so nothing can slip between the two.
+      _created.add(controller);
+      setState(() {
+        _controller = controller;
+        _isLoading = false;
+        _failed = false;
+      });
+      unawaited(controller.start());
+    } on Object {
+      // A read failure is an error state with a retry, not an unhandled async
+      // error over a screen stuck on «جارٍ التحميل…».
+      if (!mounted ||
+          widget.packKey != packKey ||
+          generation != _loadGeneration) {
+        return;
+      }
+      setState(() {
+        _controller = null;
+        _isLoading = false;
+        _failed = true;
+      });
+    }
+  }
+
+  void _retryLoad() {
+    unawaited(_load(widget.packKey));
   }
 
   @override
@@ -286,6 +340,17 @@ class _DeckOwnerState extends State<_DeckOwner> {
     // the first card and its read answering, so a screen that arrives at the card
     // from either direction does not change its face.
     if (controller == null) {
+      if (_failed) {
+        return _DeckNotice(
+          message: _loadFailed,
+          packTitle: widget.packTitle,
+          // This notice replaces the whole screen, so there is no AppBar to carry
+          // the pack's name and this is the only place it can be named.
+          showPackName: true,
+          actionLabel: _retry,
+          onAction: _retryLoad,
+        );
+      }
       return _DeckNotice(
         message: _loading,
         packTitle: widget.packTitle,
@@ -365,17 +430,10 @@ class _DeckBody extends StatelessWidget {
           //
           // The actions slot is where this app already puts a run that is metadata
           // rather than chrome, and it leaves the artwork's body exactly as drawn.
-          //
-          // **The overflow menu joins the badge here rather than replacing it.**
-          // The artwork's header is the title, a back arrow and the progress row,
-          // and this app already spends the actions slot on the one thing the
-          // artwork has no room for; the menu is the second thing it has no room
-          // for, and dropping either to make room would be a worse trade than a
-          // bar that is 48px wider than the mock. The menu itself is the same
-          // widget on all four destinations - see `AppOverflowMenu`.
+          // The overflow menu used to share this slot; it was removed app-wide
+          // and its entries now live on the More screen.
           actions: <Widget>[
             _PackKeyBadge(title: packTitle),
-            const AppOverflowMenu(),
           ],
           ),
           body: SafeArea(child: _body(context, theme, isDark)),
@@ -386,6 +444,12 @@ class _DeckBody extends StatelessWidget {
 
   Widget _body(BuildContext context, ThemeData theme, bool isDark) {
     final card = controller.current;
+    // Captured when this frame is built, so the callbacks below carry the
+    // identity of the deal the user is looking at. A second tap delivered before
+    // the rebuild carries the same token and is ignored by the controller; a
+    // tap delivered just after the rebuild carries the new token and is caught
+    // by its short debounce window. See `FlashcardController.answer`.
+    final dealToken = controller.dealToken;
 
     // **Three cases, and the order is the whole thing.**
     //
@@ -444,17 +508,32 @@ class _DeckBody extends StatelessWidget {
                   _ProgressRow(controller: controller),
                   const SizedBox(height: AppSpacing.m),
                   Expanded(
-                    child: _Card(
-                      controller: controller,
-                      entry: card,
-                      wallpaperSeed: wallpaperSeed,
+                    // «السحب للتالي» is the artwork's hint, and this is the
+                    // gesture it names: a horizontal swipe over the card
+                    // advances to the next one. Both directions work because
+                    // the pill draws chevrons pointing both ways. A swipe does
+                    // not claim knowledge, so it records the card as «لا أعرف».
+                    child: _SwipeArea(
+                      onNext: () => controller.answer(
+                        knewIt: false,
+                        token: dealToken,
+                      ),
+                      child: _Card(
+                        controller: controller,
+                        entry: card,
+                        wallpaperSeed: wallpaperSeed,
+                      ),
                     ),
                   ),
                   const SizedBox(height: AppSpacing.m),
-                  _KnowItButton(onPressed: () => controller.answer(knewIt: true)),
+                  _KnowItButton(
+                    onPressed: () =>
+                        controller.answer(knewIt: true, token: dealToken),
+                  ),
                   const SizedBox(height: AppSpacing.s),
                   _DontKnowItButton(
-                    onPressed: () => controller.answer(knewIt: false),
+                    onPressed: () =>
+                        controller.answer(knewIt: false, token: dealToken),
                   ),
                   const SizedBox(height: AppSpacing.m),
                   _RevealLink(onPressed: controller.reveal, isDark: isDark),
@@ -802,8 +881,11 @@ class _KnowItButton extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return SizedBox(
-      height: _actionHeight,
+    // **A minimum, not a fixed height.** The pill is 52 dp at the default text
+    // size; a tight box clipped its label once the user's text scale grew. The
+    // buttons are stacked in a scrollable column, so growing is safe.
+    return ConstrainedBox(
+      constraints: const BoxConstraints(minHeight: _actionHeight),
       child: FilledButton(
         onPressed: onPressed,
         style: FilledButton.styleFrom(
@@ -836,8 +918,9 @@ class _DontKnowItButton extends StatelessWidget {
     final isDark = Theme.of(context).brightness == Brightness.dark;
     // The same swap the affirmative button makes, so the pair reads as one set.
     final ink = AppColors.accentInk(isDark);
-    return SizedBox(
-      height: _actionHeight,
+    // A minimum for the same reason as `_KnowItButton` above.
+    return ConstrainedBox(
+      constraints: const BoxConstraints(minHeight: _actionHeight),
       child: OutlinedButton(
         onPressed: onPressed,
         style: OutlinedButton.styleFrom(
@@ -872,6 +955,53 @@ class _RevealLink extends StatelessWidget {
       onPressed: onPressed,
       style: TextButton.styleFrom(foregroundColor: colour),
       child: const Text(_reveal),
+    );
+  }
+}
+
+/// The gesture behind «السحب للتالي»: a horizontal swipe over the card advances
+/// the deck.
+///
+/// The pill the artwork draws is unchanged and stays purely visual; this wraps
+/// the card itself so the gesture works anywhere on it — including over the
+/// photograph and the word — without adding a control the artwork does not draw.
+/// A slow drag past a threshold and a quick fling both count, because a real
+/// swipe can end with either.
+class _SwipeArea extends StatefulWidget {
+  const _SwipeArea({required this.onNext, required this.child});
+
+  final VoidCallback onNext;
+  final Widget child;
+
+  @override
+  State<_SwipeArea> createState() => _SwipeAreaState();
+}
+
+class _SwipeAreaState extends State<_SwipeArea> {
+  /// Minimum horizontal travel, in logical pixels, for a slow drag.
+  static const double _distanceThreshold = 60;
+
+  /// Minimum horizontal release velocity, in logical pixels per second.
+  static const double _velocityThreshold = 300;
+
+  double _distance = 0;
+
+  @override
+  Widget build(BuildContext context) {
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onHorizontalDragStart: (_) => _distance = 0,
+      onHorizontalDragUpdate: (details) => _distance += details.delta.dx,
+      onHorizontalDragEnd: (details) {
+        final velocity = details.primaryVelocity ?? 0;
+        if (_distance.abs() >= _distanceThreshold ||
+            velocity.abs() >= _velocityThreshold) {
+          widget.onNext();
+        }
+        _distance = 0;
+      },
+      onHorizontalDragCancel: () => _distance = 0,
+      child: widget.child,
     );
   }
 }
@@ -969,10 +1099,16 @@ class _DeckNotice extends StatelessWidget {
     required this.packTitle,
     this.supporting,
     this.showPackName = false,
+    this.actionLabel,
+    this.onAction,
   });
 
   final String message;
   final String? supporting;
+
+  /// A retry control, when the notice reports a failure that can be retried.
+  final String? actionLabel;
+  final VoidCallback? onAction;
 
   /// Named here as well as in the bar, because the bar is not always on screen:
   /// [_DeckOwnerState.build] returns a notice *instead of* [_DeckBody], so there
@@ -1011,6 +1147,13 @@ class _DeckNotice extends StatelessWidget {
                 supporting!,
                 textAlign: TextAlign.center,
                 style: theme.textTheme.bodyMedium?.copyWith(color: secondary),
+              ),
+            ],
+            if (actionLabel != null && onAction != null) ...<Widget>[
+              const SizedBox(height: AppSpacing.m),
+              TextButton(
+                onPressed: onAction,
+                child: Text(actionLabel!),
               ),
             ],
             if (showPackName) ...<Widget>[

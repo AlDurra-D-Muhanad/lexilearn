@@ -65,38 +65,43 @@ class CustomDictionaryScreen extends StatelessWidget {
               ),
               const SizedBox(height: AppSpacing.l),
               // One height for both cards, so the pair reads as a pair even
-              // though one description is a line longer than the other.
-              SizedBox(
-                height: 280,
-                child: Row(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: <Widget>[
-                    Expanded(
-                      child: _LandingCard(
-                        icon: Icons.menu_book_rounded,
-                        title: _wordsTitle,
-                        subtitle: _wordsSubtitle,
-                        onTap: () => Navigator.of(context).push(
-                          MaterialPageRoute<void>(
-                            builder: (_) => const CustomWordsScreen(),
+              // though one description is a line longer than the other. The
+              // 280 dp drawing height is a floor: `IntrinsicHeight` lets the
+              // taller card's text push both cards past it instead of clipping
+              // at a large text scale.
+              ConstrainedBox(
+                constraints: const BoxConstraints(minHeight: 280),
+                child: IntrinsicHeight(
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: <Widget>[
+                      Expanded(
+                        child: _LandingCard(
+                          icon: Icons.menu_book_rounded,
+                          title: _wordsTitle,
+                          subtitle: _wordsSubtitle,
+                          onTap: () => Navigator.of(context).push(
+                            MaterialPageRoute<void>(
+                              builder: (_) => const CustomWordsScreen(),
+                            ),
                           ),
                         ),
                       ),
-                    ),
-                    const SizedBox(width: AppSpacing.m),
-                    Expanded(
-                      child: _LandingCard(
-                        icon: Icons.add_rounded,
-                        title: _addTitle,
-                        subtitle: _addSubtitle,
-                        onTap: () => Navigator.of(context).push(
-                          MaterialPageRoute<void>(
-                            builder: (_) => const AddCustomWordScreen(),
+                      const SizedBox(width: AppSpacing.m),
+                      Expanded(
+                        child: _LandingCard(
+                          icon: Icons.add_rounded,
+                          title: _addTitle,
+                          subtitle: _addSubtitle,
+                          onTap: () => Navigator.of(context).push(
+                            MaterialPageRoute<void>(
+                              builder: (_) => const AddCustomWordScreen(),
+                            ),
                           ),
                         ),
                       ),
-                    ),
-                  ],
+                    ],
+                  ),
                 ),
               ),
             ],
@@ -121,8 +126,10 @@ class _Header extends StatelessWidget {
     final theme = Theme.of(context);
     final isDark = theme.brightness == Brightness.dark;
 
-    return SizedBox(
-      height: 56,
+    // 56 dp is the drawing's minimum, not a cap: the row grows with the text
+    // scale instead of clipping the title.
+    return ConstrainedBox(
+      constraints: const BoxConstraints(minHeight: 56),
       child: Stack(
         alignment: Alignment.center,
         children: <Widget>[

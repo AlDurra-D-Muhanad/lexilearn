@@ -98,8 +98,16 @@ class AppSurface extends StatelessWidget {
       // `MaterialType.transparency` paints nothing — the decoration above is the
       // whole surface — but supplies the ambient text style and ink handling
       // that any widget drawn inside a surface expects.
+      //
+      // **Clipped to the card's own radius.** Without this the ink layer is a
+      // plain rectangle, so an `InkWell` filling a rounded card painted its
+      // pressed highlight into the square corners the card does not have. The
+      // shape is the same [radius] the decorated box uses, so the two can never
+      // disagree when a caller overrides one.
       child: Material(
         type: MaterialType.transparency,
+        shape: RoundedRectangleBorder(borderRadius: radius),
+        clipBehavior: Clip.antiAlias,
         child: Padding(padding: padding ?? EdgeInsets.zero, child: child),
       ),
     );

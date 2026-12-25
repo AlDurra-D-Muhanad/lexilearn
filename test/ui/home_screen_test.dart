@@ -1,5 +1,13 @@
+import 'dart:async';
+import 'dart:io';
+import 'dart:typed_data';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:lexilearn/data/dictionary/dictionary_artifact.dart';
+import 'package:lexilearn/data/dictionary/dictionary_installer.dart';
+import 'package:lexilearn/data/dictionary/dictionary_models.dart';
+import 'package:lexilearn/data/dictionary/dictionary_schema.dart';
 import 'package:lexilearn/data/vocab_repository.dart';
 import 'package:lexilearn/design/design_tokens.dart';
 import 'package:lexilearn/domain/custom_dictionary.dart';
@@ -21,6 +29,7 @@ import 'package:lexilearn/ui/wallpaper/wallpaper_catalog.dart';
 import 'package:lexilearn/ui/wallpaper/wallpaper_gradient.dart';
 import 'package:provider/provider.dart';
 import 'package:provider/single_child_widget.dart';
+import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 import '../data/dictionary/dictionary_test_env.dart';
 import '../helpers/test_env.dart';
@@ -34,6 +43,11 @@ const _searchHint = 'ابحث عن كلمة...';
 const _wordOfTheDayLabel = 'Word of the Day';
 const _meaningButton = 'معرفة المعنى';
 const _noResults = 'لا توجد نتائج. جرّب جزءاً من الكلمة.';
+const _dictionaryUnavailable = 'المعجم غير جاهز للبحث بعد.';
+
+/// The English note on one fixture entry, so the row's note alignment has a
+/// string to point at that is not the term above it.
+const _buriedNote = 'buried treasure';
 
 /// The 2×2 quick-launch grid, in reading order: title, then the grey subtitle
 /// the artwork prints under it.
@@ -106,6 +120,28 @@ Future<void> _search(WidgetTester tester, String value) async {
   await realTurnThenSettle(tester);
 }
 
+/// Types [value] into the dictionary search and waits for the row to appear.
+///
+/// **The polling loop is the dictionary's own settle.** The shared
+/// `settleDatabase` / `realTurnThenSettle` count the app database's
+/// operations; the dictionary is a separate read-only database on another
+/// isolate, so its answer is not one of them. `golden_test.dart`'s
+/// `_typeDictionaryQuery` documents the same gap and gives real time in small
+/// slices until the answer is on screen.
+Future<void> _searchDictionary(WidgetTester tester, String value) async {
+  await tester.enterText(find.byType(TextField), value);
+  await tester.pump();
+  await tester.pump(const Duration(milliseconds: 300));
+  for (var round = 0; round < 50; round++) {
+    await tester.runAsync(
+      () => Future<void>.delayed(const Duration(milliseconds: 20)),
+    );
+    await tester.pump();
+    if (textWidget(value).evaluate().isNotEmpty) break;
+  }
+  await realTurnThenSettle(tester);
+}
+
 /// Mounts [HomeScreen] on its own, with callbacks this test can observe.
 ///
 /// `HomeShell` wires `onOpenWord` to the real `Navigator.push` of
@@ -121,21 +157,29 @@ Future<void> _pumpHome(
   required String packKey,
   void Function(VocabEntry)? onOpenWord,
   void Function(String)? onPackSelected,
+  double textScale = 1.0,
 }) async {
   await tester.pumpWidget(
     Provider<VocabRepository>.value(
       value: harness.repository,
-      // `HomeScreen` carries the app's overflow menu, which reads the two
-      // seams `LexiLearnApp` installs. This stand-in bypasses the app, so it
-      // supplies them here — the same reason it supplies the repository.
+      // The screen reads the dictionary's status and the app's theme seams.
+      // This stand-in bypasses the app, so it supplies them here — the same
+      // reason it supplies the repository.
       child: MultiProvider(
         providers: appSeamProviders(
           settings: createAppSettings(harness.repository),
         ),
         child: MaterialApp(
           theme: AppTheme.light(),
-          builder: (context, child) =>
-              Directionality(textDirection: TextDirection.rtl, child: child!),
+          builder: (context, child) => Directionality(
+            textDirection: TextDirection.rtl,
+            child: MediaQuery(
+              data: MediaQuery.of(context).copyWith(
+                textScaler: TextScaler.linear(textScale),
+              ),
+              child: child!,
+            ),
+          ),
           home: HomeScreen(
             packKey: packKey,
             onPackSelected: onPackSelected ?? (_) {},
@@ -146,6 +190,55 @@ Future<void> _pumpHome(
     ),
   );
   await realTurnThenSettle(tester);
+}
+
+/// An installer that reports half-way and then never finishes.
+///
+/// The progress banner exists only while the copy is running, so a test needs a
+/// copy that stays running. The returned future is never completed: the test
+/// disposes the controller, and nothing here holds a timer or a file.
+class _StalledInstaller extends DictionaryInstaller {
+  _StalledInstaller();
+
+  @override
+  Future<DictionaryInstallOutcome> install({
+    required Future<ByteData> Function(String key) load,
+    required String targetPath,
+    required String assetPath,
+    int expectedBytes = 0,
+    void Function(DictionaryInstallProgress progress)? onProgress,
+  }) async {
+    onProgress?.call(const DictionaryInstallProgress(
+      bytesWritten: 50,
+      totalBytes: 100,
+    ));
+    return Completer<DictionaryInstallOutcome>().future;
+  }
+}
+
+/// An installer that reports half-way and waits for the test to release it.
+///
+/// Unlike [_StalledInstaller] this one can finish, so the test can drive the
+/// real `DictionaryController.start()` through to an open engine and watch the
+/// screen react to the arrival.
+class _GatedProgressInstaller extends DictionaryInstaller {
+  final Completer<void> release = Completer<void>();
+
+  @override
+  Future<DictionaryInstallOutcome> install({
+    required Future<ByteData> Function(String key) load,
+    required String targetPath,
+    required String assetPath,
+    int expectedBytes = dictionaryArtifactBytes,
+    void Function(DictionaryInstallProgress progress)? onProgress,
+  }) async {
+    onProgress?.call(const DictionaryInstallProgress(
+      bytesWritten: 50,
+      totalBytes: 100,
+    ));
+    await release.future;
+    return DictionaryInstallOutcome.alreadyInstalled;
+  }
 }
 
 /// The pack under test, as literals.
@@ -172,6 +265,7 @@ const _fixtureEntries = <VocabEntry>[
     term: 'Buried',
     translations: <String>['دفن', 'مدفون'],
     phonetic: '/ˈbɛrid/',
+    note: _buriedNote,
   ),
   VocabEntry(
     id: 'c',
@@ -664,10 +758,17 @@ void main() {
       expect(textWidget('مدفون'), findsOneWidget);
       // An English term in an Arabic app must not be reordered by the app's
       // direction; a translation must be.
-      expect(tester.widget<Text>(textWidget('Buried')).textDirection,
-          TextDirection.ltr);
+      final term = tester.widget<Text>(textWidget('Buried'));
+      expect(term.textDirection, TextDirection.ltr);
+      expect(term.textAlign, TextAlign.right,
+          reason: 'an LTR term still sits against the RTL row\'s right edge');
       expect(tester.widget<Text>(textWidget('مدفون')).textDirection,
           TextDirection.rtl);
+      // The English note is LTR for the same shaping reason, and aligns with
+      // the term above it rather than against the row's LTR start (the left).
+      final note = tester.widget<Text>(textWidget(_buriedNote));
+      expect(note.textDirection, TextDirection.ltr);
+      expect(note.textAlign, TextAlign.right);
     });
 
     testWidgets('a query with no matches shows an empty message', (tester) async {
@@ -821,13 +922,114 @@ void main() {
     /// is a ten-minute hang with no message naming the cause
     /// (`docs/engineering-standards.md` §5).
     late DictionaryFixture fixture;
+    late DictionaryEntry childEntry;
 
     setUpAll(() async {
       fixture = await DictionaryFixture.open();
+      childEntry = (await fixture.store.entryByNorm('child'))!;
     });
 
     tearDownAll(() async {
       await fixture.close();
+    });
+
+    Widget hostWith(DictionaryController dictionary) => MultiProvider(
+          providers: <SingleChildWidget>[
+            Provider<VocabRepository>.value(value: harness.repository),
+            ...appSeamProviders(
+              settings: createAppSettings(harness.repository),
+              dictionary: dictionary,
+            ),
+          ],
+          child: MaterialApp(
+            theme: AppTheme.light(),
+            builder: (context, child) =>
+                Directionality(textDirection: TextDirection.rtl, child: child!),
+            home: HomeScreen(
+              packKey: dictionaryPackKey,
+              onPackSelected: (_) {},
+              onOpenWord: (_) {},
+            ),
+          ),
+        );
+
+    testWidgets(
+        'a query typed while the copy runs is re-run when the engine lands, '
+        'not declared "no results"', (tester) async {
+      final installer = _GatedProgressInstaller();
+      final dictionary = DictionaryController(
+        repository: harness.repository,
+        installer: installer,
+        loadAsset: (_) async => ByteData(0),
+        loadMorphology: (_) async =>
+            File(morphologyAssetPath).readAsStringSync(),
+        targetPath: File(dictionaryAssetPath).absolute.path,
+        databaseFactory: databaseFactoryFfi,
+      );
+      addTearDown(dictionary.dispose);
+      unawaited(dictionary.start());
+
+      await tester.pumpWidget(hostWith(dictionary));
+      await realTurnThenSettle(tester);
+      expect(dictionary.isInstalling, isTrue);
+
+      await tester.enterText(find.byType(TextField), 'child');
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+
+      // While the copy runs: the determinate progress banner explains the wait
+      // instead of a false "no results" (or a pack search that cannot find the
+      // dictionary's words).
+      final progress = find.descendant(
+        of: find.byType(HomeScreen),
+        matching: find.byType(LinearProgressIndicator),
+      );
+      expect(progress, findsOneWidget);
+      expect(tester.widget<LinearProgressIndicator>(progress).value, 0.5);
+      expect(inHome(_noResults), findsNothing);
+      expect(inHome(_dictionaryUnavailable), findsNothing);
+      expect(textWidget(childEntry.word), findsNothing);
+
+      // The copy finishes and the engine opens. The query the field already
+      // holds must run by itself, with no further typing.
+      installer.release.complete();
+      for (var round = 0;
+          round < 200 && !textWidget(childEntry.word).evaluate().isNotEmpty;
+          round++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)),
+        );
+        await tester.pump();
+      }
+      await realTurnThenSettle(tester);
+
+      expect(dictionary.isReady, isTrue);
+      expect(textWidget(childEntry.word), findsOneWidget,
+          reason: 'the pending query ran as soon as the engine arrived');
+      expect(inHome(_noResults), findsNothing);
+      expect(find.byType(LinearProgressIndicator), findsNothing);
+      expect(find.byType(CircularProgressIndicator), findsNothing);
+    });
+
+    testWidgets('with no engine coming, a dictionary query says it is not ready '
+        'instead of "no results"', (tester) async {
+      final dictionary = DictionaryController.idle();
+      addTearDown(dictionary.dispose);
+      unawaited(dictionary.start());
+
+      await tester.pumpWidget(hostWith(dictionary));
+      await realTurnThenSettle(tester);
+
+      await tester.enterText(find.byType(TextField), 'child');
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      await realTurnThenSettle(tester);
+
+      expect(inHome(_dictionaryUnavailable), findsOneWidget);
+      expect(inHome(_noResults), findsNothing);
+      expect(textWidget(childEntry.word), findsNothing);
+      expect(find.byType(LinearProgressIndicator), findsNothing);
+      expect(find.byType(CircularProgressIndicator), findsNothing);
     });
 
     testWidgets('the card appears when the dictionary lands, with no '
@@ -889,6 +1091,121 @@ void main() {
           reason: 'the card must appear on the signal, not after a navigation');
       expect(find.byType(HomeScreen), findsOneWidget,
           reason: 'the screen is still the one that was mounted');
+    });
+
+    testWidgets('a dictionary row aligns its Latin headword and phonetic '
+        'against the right edge', (tester) async {
+      // The dictionary's rows are RTL, like every other row in the app, but
+      // the headword and its phonetic are Latin runs. LTR on them decides how
+      // the run is shaped and ordered; without an explicit right alignment
+      // they sit against the start of their own LTR box — the *left* edge of
+      // an RTL row — while the Arabic sense under them sits on the right.
+      harness.repository.attachDictionary(fixture.engine);
+      // **Not disposed here.** `DictionaryController.dispose` closes its
+      // engine, and this fixture's engine and database are shared by every
+      // test in the group and closed in `tearDownAll`.
+      final dictionary = DictionaryController.ready(fixture.engine);
+
+      await tester.pumpWidget(
+        MultiProvider(
+          providers: <SingleChildWidget>[
+            Provider<VocabRepository>.value(value: harness.repository),
+            ...appSeamProviders(
+              settings: createAppSettings(harness.repository),
+              dictionary: dictionary,
+            ),
+          ],
+          child: MaterialApp(
+            theme: AppTheme.light(),
+            builder: (context, child) =>
+                Directionality(textDirection: TextDirection.rtl, child: child!),
+            home: HomeScreen(
+              packKey: dictionaryPackKey,
+              onPackSelected: (_) {},
+              onOpenWord: (_) {},
+            ),
+          ),
+        ),
+      );
+      await realTurnThenSettle(tester);
+
+      await _searchDictionary(tester, 'child');
+
+      expect(textWidget(childEntry.word), findsOneWidget);
+      final headword = tester.widget<Text>(textWidget(childEntry.word));
+      expect(headword.textDirection, TextDirection.ltr);
+      expect(headword.textAlign, TextAlign.right,
+          reason: 'an LTR headword still starts at the RTL row\'s right edge');
+
+      expect(childEntry.ipa, isNotNull);
+      final phonetic = tester.widget<Text>(textWidget(childEntry.ipa!));
+      expect(phonetic.textDirection, TextDirection.ltr);
+      expect(phonetic.textAlign, TextAlign.right,
+          reason: 'the phonetic lines up with the headword it describes');
+      expect(tester.takeException(), isNull);
+    });
+  });
+
+  group('the dictionary copy banner', () {
+    testWidgets('the progress bar has a visible track and a legible fill',
+        (tester) async {
+      // The bar's unfilled track used to be the card's own surface, so the
+      // part still to copy was invisible, and the fill was the bare brand gold
+      // which measures 1.95 : 1 on a light surface. The track is the mode's
+      // border hairline and the fill is `accentInk`, the same rule the
+      // flashcards and quiz bars follow.
+      final dictionary = DictionaryController(
+        repository: harness.repository,
+        installer: _StalledInstaller(),
+        loadAsset: (_) async => ByteData(0),
+        loadMorphology: (_) async => '',
+        targetPath: 'unused-dictionary.db',
+        databaseFactory: databaseFactoryFfi,
+      );
+      addTearDown(dictionary.dispose);
+      unawaited(dictionary.start());
+
+      Widget host(ThemeMode mode) => MultiProvider(
+            providers: <SingleChildWidget>[
+              Provider<VocabRepository>.value(value: harness.repository),
+              ...appSeamProviders(
+                settings: createAppSettings(harness.repository),
+                dictionary: dictionary,
+              ),
+            ],
+            child: MaterialApp(
+              theme: AppTheme.light(),
+              darkTheme: AppTheme.dark(),
+              themeMode: mode,
+              builder: (context, child) =>
+                  Directionality(textDirection: TextDirection.rtl, child: child!),
+              home: HomeScreen(
+                packKey: dictionaryPackKey,
+                onPackSelected: (_) {},
+                onOpenWord: (_) {},
+              ),
+            ),
+          );
+
+      for (final mode in <ThemeMode>[ThemeMode.light, ThemeMode.dark]) {
+        await tester.pumpWidget(host(mode));
+        await realTurnThenSettle(tester);
+        expect(tester.takeException(), isNull);
+
+        final isDark = mode == ThemeMode.dark;
+        final bar = tester.widget<LinearProgressIndicator>(
+          find.byType(LinearProgressIndicator),
+        );
+        final track = isDark ? AppColors.borderDark : AppColors.borderLight;
+        expect(bar.value, 0.5, reason: 'the reported half-way progress is drawn');
+        expect(bar.backgroundColor, track,
+            reason: 'the unfilled track is visible, not the card\'s own fill');
+        expect(bar.valueColor?.value, AppColors.accentInk(isDark));
+        expect(bar.color, isNull);
+        expect(contrastRatio(bar.valueColor!.value!, track),
+            greaterThanOrEqualTo(3.0),
+            reason: 'the fill clears the track at the non-text contrast floor');
+      }
     });
   });
 
@@ -1131,6 +1448,50 @@ void main() {
         ),
         findsOneWidget,
       );
+    });
+
+    testWidgets('the tiles grow with the text scale instead of clipping it',
+        (tester) async {
+      // The grid used to fix each tile's height with a 1.15 aspect ratio, so a
+      // larger text scale clipped the title and subtitle inside the tile. The
+      // row height is now the larger of that ratio and the measured content.
+      // On the 360-dp phone the default row is the ratio's 135.7 dp; at 1.3x
+      // the measured title and subtitle exceed it, so the row has to grow.
+      // No pack is installed so the word-of-the-day card — and its own label
+      // row, which is not what this test is about — is not in the tree; the
+      // test font is much wider than the shipped Arabic face, so at 1.3x the
+      // label would overflow for a reason the grid's geometry has nothing to do
+      // with.
+      _useAPhone(tester);
+
+      Rect tileSurface(String title) => tester.getRect(
+            find.ancestor(
+              of: inHome(title),
+              matching: find.byType(AppSurface),
+            ),
+          );
+
+      await _pumpHome(tester, harness, packKey: 'not-installed');
+      expect(tester.takeException(), isNull);
+      final baseHeight = tileSurface(_tiles[0][0]).height;
+
+      await _pumpHome(
+        tester,
+        harness,
+        packKey: 'not-installed',
+        textScale: 1.3,
+      );
+      expect(tester.takeException(), isNull);
+      final scaledHeight = tileSurface(_tiles[0][0]).height;
+
+      expect(scaledHeight, greaterThan(baseHeight),
+          reason: 'the height follows the measured text, not a fixed ratio');
+      for (final tile in _tiles) {
+        expect(inHome(tile[0]), findsOneWidget);
+        expect(inHome(tile[1]), findsOneWidget);
+        expect(tileSurface(tile[0]).height, closeTo(scaledHeight, 0.5),
+            reason: 'every tile in a row shares the measured height');
+      }
     });
   });
 

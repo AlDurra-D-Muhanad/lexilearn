@@ -3,6 +3,7 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:lexilearn/data/dictionary/dictionary_models.dart';
+import 'package:lexilearn/data/pack_dao.dart';
 import 'package:lexilearn/domain/dictionary_pack.dart';
 import 'package:lexilearn/data/vocab_repository.dart';
 import 'package:lexilearn/design/design_tokens.dart';
@@ -64,6 +65,10 @@ class _HomeShellState extends State<HomeShell> {
   /// `test/ui/home_shell_test.dart` switches to a destination and settles
   /// without giving the real event loop a turn, so anything waiting on a read
   /// there never arrives.
+  ///
+  /// When a pack is later deleted or replaced, the settings screen reconciles
+  /// through this shell's pack-selection callback and this screen either reads
+  /// the new pack's title or clears it.
   String _activePackTitle = '';
 
   /// The dictionary's controller, so the shell can react to it becoming
@@ -192,17 +197,55 @@ class _HomeShellState extends State<HomeShell> {
   }
 
   Future<void> _loadActivePack() async {
-    final packs = await widget.repository.packs();
+    final List<PackSummary> packs;
+    try {
+      packs = await widget.repository.packs();
+    } on Object {
+      // A startup read that fails is not worth crashing the shell over: every
+      // destination has an empty state for "no pack resolved yet", and the
+      // dictionary listener can still fill the gap if the dictionary becomes
+      // ready. This is the read `AppSettingsController`'s doc used to point at
+      // as the unguarded one.
+      return;
+    }
     // A shell torn down mid-query, or an install with no pack at all, leaves
     // the key empty and every screen renders its own empty state.
-    if (!mounted || packs.isEmpty) return;
+    if (!mounted) return;
+    if (packs.isEmpty) {
+      if (_activePackKey.isNotEmpty || _activePackTitle.isNotEmpty) {
+        setState(() {
+          _activePackKey = '';
+          _activePackTitle = '';
+        });
+      }
+      return;
+    }
+    // A selection the user already made is kept when it is still installed;
+    // only a missing selection is replaced by the first pack.
+    if (_userChosePack &&
+        packs.any((pack) => pack.packKey == _activePackKey)) {
+      return;
+    }
+    final first = packs.first;
     setState(() {
-      _activePackKey = packs.first.packKey;
-      _activePackTitle = packs.first.title;
+      _activePackKey = first.packKey;
+      _activePackTitle = first.title;
     });
   }
 
   void _selectPack(String packKey) {
+    // The empty key is not a pack choice: it is Settings reporting that the
+    // last pack was deleted or that a restore came back with no packs. Clearing
+    // it leaves `_userChosePack` alone, so a dictionary that finishes copying
+    // later can still become the default.
+    if (packKey.isEmpty) {
+      if (_activePackKey.isEmpty && _activePackTitle.isEmpty) return;
+      setState(() {
+        _activePackKey = '';
+        _activePackTitle = '';
+      });
+      return;
+    }
     _userChosePack = true;
     // The title is cleared rather than left stale: a chip that still names the
     // pack the app was on a moment ago is worse than a chip that says nothing
@@ -220,7 +263,13 @@ class _HomeShellState extends State<HomeShell> {
   /// pack in it** — a pack imported after the app opened is not in the list the
   /// shell read at start-up.
   Future<void> _readPackTitle(String packKey) async {
-    final title = await widget.repository.packTitle(packKey);
+    final String title;
+    try {
+      title = await widget.repository.packTitle(packKey);
+    } on Object {
+      // The chip stays blank rather than taking the destination down.
+      return;
+    }
     if (!mounted || _activePackKey != packKey) return;
     setState(() => _activePackTitle = title);
   }
@@ -456,9 +505,11 @@ class _BottomBar extends StatelessWidget {
 /// confirmation's own `PopScope` cancelled the dialog as designed **and** the
 /// shell's `PopScope` fired too, so one back press closed the dialog *and*
 /// jumped the bar to Home. A control that cannot tell whether the block was its
-/// own is not a control. With one `PopScope` per destination — and
-/// `MoreScreen`'s folding its confirmation into the same one through [onBack] —
-/// each back press has exactly one decision and one owner.
+/// own is not a control. With one `PopScope` per destination — and any
+/// confirmation a destination opens folded into the same one through [onBack] —
+/// each back press has exactly one decision and one owner. `MoreScreen` is now a
+/// short hub with no confirmation of its own; the destructive confirmations live
+/// on the pushed Settings and Statistics screens, which pop as routes.
 ///
 /// **Home has none, and that is the other half of what the user asked for.** On
 /// Home nothing vetoes the pop, `maybePop` bubbles, and the engine closes the
@@ -473,10 +524,10 @@ class ShellBackToHome extends StatelessWidget {
 
   /// Handles the back press instead of switching to Home.
   ///
-  /// `MoreScreen` passes its confirmation's cancel here so that a back press
-  /// closes the dialog **and stays on the tab**, rather than closing the dialog
-  /// and jumping to Home. Null on the other destinations, which have nothing
-  /// that could want a back press of its own.
+  /// Null on the current destinations, which have nothing that could want a
+  /// back press of its own; kept for a destination that folds a confirmation
+  /// into its own `PopScope` so a back press closes the dialog **and stays on
+  /// the tab** rather than closing the dialog and jumping to Home.
   final VoidCallback? onBack;
 
   @override

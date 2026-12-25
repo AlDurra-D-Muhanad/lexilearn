@@ -8,6 +8,7 @@ import 'package:lexilearn/ui/home/home_screen.dart';
 import 'package:lexilearn/ui/home_shell.dart';
 import 'package:lexilearn/ui/more/more_screen.dart';
 import 'package:lexilearn/ui/quiz/quiz_setup_screen.dart';
+import 'package:lexilearn/ui/stats/stats_screen.dart';
 import 'package:lexilearn/ui/word_detail/word_detail_screen.dart';
 
 import '../helpers/test_env.dart';
@@ -45,8 +46,13 @@ void main() {
   tearDown(() => harness.dispose());
 
   /// The bottom bar's selected index, read off the widget the bar draws from.
-  int barIndex(WidgetTester tester) =>
-      tester.widget<NavigationBar>(find.byType(NavigationBar)).selectedIndex;
+  ///
+  /// `skipOffstage: false` because a pushed route (Statistics, Settings, …)
+  /// covers the shell without removing it: the bar is still mounted underneath
+  /// and reading its index is how these tests say "the bar never moved".
+  int barIndex(WidgetTester tester) => tester
+      .widget<NavigationBar>(find.byType(NavigationBar, skipOffstage: false))
+      .selectedIndex;
 
   group('back from a bottom-bar destination', () {
     for (final (icon, screen) in _otherDestinations) {
@@ -201,20 +207,38 @@ void main() {
   });
 
   group('the back button and a confirmation', () {
-    testWidgets('cancels the dialog and stays on the tab', (tester) async {
+    testWidgets('cancels the confirmation and stays on the screen',
+        (tester) async {
       // **The bug the first attempt at this fix shipped.** The shell's `PopScope`
-      // and the confirmation's own both veto the same route, and a blocked pop
+      // and the confirmation's own both vetoed the same route, and a blocked pop
       // fires *every* `PopEntry` on that route — so one press closed the dialog
       // *and* jumped the bar to Home. Measured, not assumed.
       //
-      // Exactly one `PopScope` per destination is what prevents it, and that is
-      // asserted here by the outcome: the dialog closes and `المزيد` is still
-      // the bar's selection.
+      // The destructive confirmations now live on the pushed Settings and
+      // Statistics screens rather than on a bottom-bar tab, so the guard moved
+      // with them: back cancels the confirmation and leaves the route standing,
+      // the next back pops the route back to the More tab **with the bar still
+      // on `المزيد`**, and only then does back from the tab return to Home.
+      await tester.runAsync(
+        () => harness.repository.recordAnswer(
+          packKey: 'en_ar',
+          entryId: 'serenity-1',
+          wasCorrect: true,
+        ),
+      );
       await pumpShell(tester, harness.repository);
       await tester.tap(find.byIcon(Icons.apps));
       await tester.pumpAndSettle();
       await settleDatabase(tester);
       expect(find.byType(MoreScreen), findsOneWidget);
+
+      final statsRow = find.byKey(const ValueKey<String>('more-stats-row'));
+      await tester.ensureVisible(statsRow);
+      await tester.pumpAndSettle();
+      await tester.tap(statsRow);
+      await tester.pumpAndSettle();
+      await settleDatabase(tester);
+      expect(find.byType(StatsScreen), findsOneWidget);
 
       final reset = find.widgetWithText(OutlinedButton, 'مسح التقدم');
       await tester.ensureVisible(reset);
@@ -227,11 +251,20 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(find.text('مسح التقدم؟'), findsNothing, reason: 'the dialog closed');
-      expect(find.byType(MoreScreen), findsOneWidget,
-          reason: 'and the tab did NOT jump to Home');
+      expect(find.byType(StatsScreen), findsOneWidget,
+          reason: 'and the route did not pop; back stayed on the screen');
       expect(barIndex(tester), 3);
 
-      // And back still works afterwards, now that the dialog is gone.
+      // The next press pops the Statistics route back to More; the bar never
+      // moved while the confirmation was up.
+      await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
+      await settleDatabase(tester);
+      expect(find.byType(StatsScreen), findsNothing);
+      expect(find.byType(MoreScreen), findsOneWidget);
+      expect(barIndex(tester), 3);
+
+      // And back from More still returns to Home afterwards.
       await tester.binding.handlePopRoute();
       await tester.pumpAndSettle();
       // The last press is a bar switch back to Home, which remounts `HomeScreen`
@@ -241,6 +274,7 @@ void main() {
 
       expect(find.byType(HomeScreen), findsOneWidget,
           reason: 'the next back press goes Home, as it should');
+      expect(barIndex(tester), 0);
     });
   });
 

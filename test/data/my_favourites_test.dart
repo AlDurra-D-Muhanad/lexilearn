@@ -172,6 +172,61 @@ void main() {
         ]),
       );
     });
+
+    test('a colon in a pack key cannot collide with a colon in an entry id',
+        () async {
+      await repository.importPack(PackCodec.encodePack(const VocabPack(
+        schemaVersion: 1,
+        packId: 'a:b',
+        title: 'Colon key',
+        sourceLanguage: 'en',
+        targetLanguage: 'ar',
+        entries: <VocabEntry>[
+          VocabEntry(id: 'c', term: 'colon word', translations: <String>['كلمة']),
+        ],
+      )));
+      await repository.importPack(PackCodec.encodePack(const VocabPack(
+        schemaVersion: 1,
+        packId: 'a',
+        title: 'Plain key',
+        sourceLanguage: 'en',
+        targetLanguage: 'ar',
+        entries: <VocabEntry>[
+          VocabEntry(
+              id: 'b:c', term: 'plain word', translations: <String>['كلمة']),
+        ],
+      )));
+      await repository.setFavorite(
+        packKey: 'a:b', entryId: 'c', isFavorite: true);
+      await repository.setFavorite(
+        packKey: 'a', entryId: 'b:c', isFavorite: true);
+
+      final entries = await repository.myFavourites();
+      expect(entries, hasLength(2));
+      expect(
+        entries.map((entry) => entry.id),
+        containsAll(<String>['myfav:a%3Ab:c', 'myfav:a:b:c']),
+      );
+      final colonEntry =
+          entries.firstWhere((entry) => entry.id == 'myfav:a%3Ab:c');
+      expect(colonEntry.term, 'colon word');
+      final plainEntry =
+          entries.firstWhere((entry) => entry.id == 'myfav:a:b:c');
+      expect(plainEntry.term, 'plain word');
+
+      // The rewritten id still resolves an answer back to its real source.
+      await repository.recordAnswer(
+        packKey: myFavouritesPackKey,
+        entryId: colonEntry.id,
+        wasCorrect: true,
+      );
+      final progress = await harness.database.query(
+        'word_progress',
+        where: 'pack_key = ? AND entry_id = ?',
+        whereArgs: <Object?>['a:b', 'c'],
+      );
+      expect(progress, hasLength(1));
+    });
   });
 
   group('the pack list', () {
@@ -225,6 +280,26 @@ void main() {
       expect(await repository.packTitle(myFavouritesPackKey),
           isNot(contains(myFavouritesPackKey)),
           reason: 'a key is an identifier and must not reach the user');
+    });
+
+    test('the list counts saved words without resolving each one', () async {
+      final dictionary = await DictionaryFixture.open();
+      addTearDown(dictionary.close);
+      await repository.setFavorite(
+        packKey: dictionaryPackKey,
+        entryId: dictionaryEntryId('child'),
+        isFavorite: true,
+      );
+      // Any attempt to resolve the saved dictionary word now fails, so a
+      // `packs()` that calls `myFavourites()` to get the count breaks here.
+      await dictionary.close();
+      repository.attachDictionary(dictionary.engine);
+
+      final packs = await repository.packs();
+      final derived =
+          packs.firstWhere((pack) => pack.packKey == myFavouritesPackKey);
+      expect(derived.entryCount, 1,
+          reason: 'the count is the favourites table, not a resolved list');
     });
   });
 

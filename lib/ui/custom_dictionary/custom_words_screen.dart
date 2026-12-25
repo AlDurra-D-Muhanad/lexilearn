@@ -76,6 +76,19 @@ class _CustomWordsScreenState extends State<CustomWordsScreen> {
 
   bool _failed = false;
 
+  /// The latest favourite-toggle generation per entry id.
+  ///
+  /// A failed write may only put the heart back if it is still the newest
+  /// attempt for that word; an older failure must not clobber a newer tap's
+  /// state. See [_toggleFavorite].
+  final Map<String, int> _favoriteWriteGenerations = <String, int>{};
+
+  /// The tail of the write queue per entry id.
+  ///
+  /// Writes are issued one after another per word so the database's final value
+  /// follows the order of the taps even when a repository answers out of order.
+  final Map<String, Future<void>> _favoriteQueues = <String, Future<void>>{};
+
   @override
   void initState() {
     super.initState();
@@ -120,31 +133,62 @@ class _CustomWordsScreenState extends State<CustomWordsScreen> {
   /// The pixels change first so the heart answers the tap at once; a failed
   /// write puts the old value back, because a filled heart the database does
   /// not know about is a lie about what will be there next launch.
+  ///
+  /// **Each tap gets a generation and a place in that word's write queue.** Two
+  /// quick taps must not let the first write's failure roll the heart back past
+  /// the second tap, and must not let the two `setFavorite` calls land out of
+  /// order. The queue keeps tap order in the database; the generation keeps an
+  /// older failure from touching the newer intent.
   Future<void> _toggleFavorite(VocabEntry entry) async {
-    final wasFavorite = _favoriteIds.contains(entry.id);
+    final id = entry.id;
+    final target = !_favoriteIds.contains(id);
+    final generation = (_favoriteWriteGenerations[id] ?? 0) + 1;
+    _favoriteWriteGenerations[id] = generation;
     setState(() {
-      if (wasFavorite) {
-        _favoriteIds.remove(entry.id);
+      if (target) {
+        _favoriteIds.add(id);
       } else {
-        _favoriteIds.add(entry.id);
+        _favoriteIds.remove(id);
       }
     });
-    try {
-      await context.read<VocabRepository>().setFavorite(
-        packKey: customDictionaryPackKey,
-        entryId: entry.id,
-        isFavorite: !wasFavorite,
-      );
-    } catch (_) {
-      if (!mounted) return;
-      setState(() {
-        if (wasFavorite) {
-          _favoriteIds.add(entry.id);
-        } else {
-          _favoriteIds.remove(entry.id);
-        }
-      });
+
+    final repository = context.read<VocabRepository>();
+    Future<void> write() async {
+      try {
+        await repository.setFavorite(
+          packKey: customDictionaryPackKey,
+          entryId: id,
+          isFavorite: target,
+        );
+      } catch (_) {
+        if (!mounted) return;
+        // A newer tap owns the heart now; this failure is not allowed to put
+        // the previous value back.
+        if (_favoriteWriteGenerations[id] != generation) return;
+        setState(() {
+          // Only revert if the optimistic value is still what is shown.
+          if (_favoriteIds.contains(id) != target) return;
+          if (target) {
+            _favoriteIds.remove(id);
+          } else {
+            _favoriteIds.add(id);
+          }
+        });
+      }
     }
+
+    final previous = _favoriteQueues[id];
+    final Future<void> next = previous == null ? write() : previous.then((_) => write());
+    _favoriteQueues[id] = next;
+    await next;
+  }
+
+  void _retryLoad() {
+    setState(() {
+      _isLoading = true;
+      _failed = false;
+    });
+    unawaited(_load());
   }
 
   /// Asks, then deletes.
@@ -246,18 +290,20 @@ class _CustomWordsScreenState extends State<CustomWordsScreen> {
                         message: _loadFailed,
                         style: theme.textTheme.headlineSmall,
                         actionLabel: _retry,
-                        onAction: () {
-                          setState(() {
-                            _isLoading = true;
-                            _failed = false;
-                          });
-                          unawaited(_load());
-                        },
+                        onAction: _retryLoad,
                       )
                     else if (_words.isEmpty)
                       _EmptyState(onAdd: _openAdd)
-                    else
+                    else ...<Widget>[
+                      // A failed reload that left the old words on screen is
+                      // shown beside the data it did not replace, with a retry,
+                      // rather than hidden behind a stale list.
+                      if (_failed) ...<Widget>[
+                        _ReloadFailureBanner(onRetry: _retryLoad),
+                        const SizedBox(height: AppSpacing.s),
+                      ],
                       ..._list(secondary, error),
+                    ],
                   ],
                 ),
               ),
@@ -320,8 +366,10 @@ class _Header extends StatelessWidget {
     final theme = Theme.of(context);
     final isDark = theme.brightness == Brightness.dark;
 
-    return SizedBox(
-      height: 64,
+    // 64 dp is the drawing's minimum; a large text scale grows the header
+    // rather than clipping the title or the count.
+    return ConstrainedBox(
+      constraints: const BoxConstraints(minHeight: 64),
       child: Stack(
         alignment: Alignment.center,
         children: <Widget>[
@@ -524,6 +572,52 @@ class _DeleteDialog extends StatelessWidget {
             ),
           ],
         ),
+      ),
+    );
+  }
+}
+
+/// A failed reload that did not blank the list: the same sentence as the empty
+/// failure, beside the rows it did not replace.
+class _ReloadFailureBanner extends StatelessWidget {
+  const _ReloadFailureBanner({required this.onRetry});
+
+  final VoidCallback onRetry;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final isDark = theme.brightness == Brightness.dark;
+    final secondary = isDark
+        ? AppColors.textSecondaryDark
+        : AppColors.textSecondaryLight;
+
+    return AppSurface(
+      padding: const EdgeInsetsDirectional.only(
+        start: AppSpacing.m,
+        top: AppSpacing.xs,
+        bottom: AppSpacing.xs,
+        end: AppSpacing.s,
+      ),
+      child: Row(
+        children: <Widget>[
+          Icon(
+            Icons.error_outline_rounded,
+            size: 20,
+            color: theme.colorScheme.error,
+          ),
+          const SizedBox(width: AppSpacing.s),
+          Expanded(
+            child: Text(
+              _loadFailed,
+              style: theme.textTheme.bodySmall?.copyWith(color: secondary),
+            ),
+          ),
+          TextButton(
+            onPressed: onRetry,
+            child: const Text(_retry),
+          ),
+        ],
       ),
     );
   }

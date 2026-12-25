@@ -1,28 +1,36 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:lexilearn/app.dart';
+import 'package:lexilearn/data/vocab_repository.dart';
 import 'package:lexilearn/ui/settings/app_settings_controller.dart';
 import 'package:lexilearn/domain/vocab_entry.dart';
 import 'package:lexilearn/domain/vocab_pack.dart';
 import 'package:lexilearn/ui/home_shell.dart';
 import 'package:lexilearn/ui/link/external_link.dart';
 import 'package:lexilearn/ui/settings/app_info_screen.dart';
-import 'package:lexilearn/ui/settings/app_overflow_menu.dart';
+import 'package:lexilearn/ui/settings/settings_screen.dart';
+import 'package:sqflite/sqflite.dart' show Database;
 
 import '../helpers/test_env.dart';
 
-/// The copy the overflow menu and the about screen draw, as
-/// `lib/ui/settings/` spells it.
-const _appInfoLabel = 'معلومات التطبيق';
+/// The copy the More, about and settings screens draw, as `lib/ui/` spells it.
+const _moreAboutLabel = 'حول التطبيق';
+const _settingsTitle = 'الإعدادات';
 const _attributionLabel = 'المصادر';
 const _themeSystem = 'حسب النظام';
 const _themeLight = 'فاتح';
 const _themeDark = 'داكن';
 const _telegramLabel = 'تواصل معي على تيلغرام';
 const _developerName = 'Muhanad';
+
+const _moreAboutRow = ValueKey<String>('more-about-row');
+const _moreSettingsRow = ValueKey<String>('more-settings-row');
+const _aboutSourcesRow = ValueKey<String>('about-sources-row');
+const _aboutTelegramRow = ValueKey<String>('about-telegram-row');
 
 /// The pack the fixtures install.
 const _pack = VocabPack(
@@ -64,22 +72,51 @@ void main() {
     if (!closed) await harness.dispose();
   });
 
-  /// Mounts the real app and opens the overflow menu.
-  Future<void> openOverflowMenu(WidgetTester tester) async {
+  /// Mounts the real app and opens the More destination.
+  Future<void> openMore(WidgetTester tester) async {
     await pumpShell(tester, harness.repository);
-    await tester.tap(threeDotMenu);
+    await tester.tap(find.byIcon(Icons.apps));
+    await tester.pumpAndSettle();
+    await settleDatabase(tester);
+  }
+
+  /// Mounts the real app and opens the about screen from the More page.
+  Future<void> openAbout(WidgetTester tester) async {
+    await openMore(tester);
+    await tester.tap(find.byKey(_moreAboutRow));
+    await tester.pumpAndSettle();
+    await settleDatabase(tester);
+    expect(find.byType(AppInfoScreen), findsOneWidget);
+  }
+
+  /// Mounts the real app and opens the settings screen from the More page.
+  Future<void> openSettings(WidgetTester tester) async {
+    await openMore(tester);
+    await tester.tap(find.byKey(_moreSettingsRow));
+    await tester.pumpAndSettle();
+    await settleDatabase(tester);
+    expect(find.byType(SettingsScreen), findsOneWidget);
+  }
+
+  /// Scrolls the current screen's list until [finder] is on screen.
+  Future<void> scrollTo(WidgetTester tester, Finder finder) async {
+    await tester.scrollUntilVisible(
+      finder,
+      160,
+      scrollable: find.byType(Scrollable).last,
+    );
     await tester.pumpAndSettle();
   }
 
-  group('the overflow menu', () {
-    testWidgets('every destination carries it', (tester) async {
-      // Item 1, and the part of it that is a decision rather than a tap: the
-      // control is on **all four** bottom-bar destinations, not only on Home
-      // where the user noticed it missing. A menu on one screen and not three
-      // reads as a bug on the other three. See `AppOverflowMenu`.
+  group('the removed overflow menu', () {
+    testWidgets('no destination carries a three-dot menu any more',
+        (tester) async {
+      // The user asked for the three-dot control to be removed app-wide and
+      // its entries moved into More. A menu that survived on one destination
+      // would be a second place to change the app.
       await pumpShell(tester, harness.repository);
-      expect(find.byType(AppOverflowMenu), findsOneWidget,
-          reason: 'Home carries the menu');
+      expect(find.byIcon(Icons.more_vert), findsNothing,
+          reason: 'Home carries no menu');
 
       for (final icon in <IconData>[
         Icons.style_outlined,
@@ -89,36 +126,31 @@ void main() {
         await tester.tap(barDestinationIcon(icon));
         await tester.pumpAndSettle();
         await settleDatabase(tester);
-        expect(find.byType(AppOverflowMenu), findsOneWidget,
-            reason: 'the destination reached by $icon carries the menu');
+        expect(find.byIcon(Icons.more_vert), findsNothing,
+            reason: 'the destination reached by $icon carries no menu');
       }
-    });
 
-    testWidgets('the three-dot control is at the top of the screen',
-        (tester) async {
-      // "at the top" is measured, not asserted as a word. On the three screens
-      // with an AppBar the menu has to be *inside* it; on Home, which has no
-      // AppBar, it has to sit in the header row. Either way it is above the
-      // body, and this is what a screenshot would show.
-      await pumpShell(tester, harness.repository);
-
-      final onHome = tester.getTopLeft(find.byType(AppOverflowMenu));
-      expect(onHome.dy,
-          lessThan(tester.getTopLeft(find.byType(TextField)).dy),
-          reason: 'Home has no AppBar; the menu is in the header above the search');
-
-      await tester.tap(find.byIcon(Icons.apps));
+      // Nor on the pushed settings and about screens.
+      await tester.tap(find.byKey(_moreSettingsRow));
       await tester.pumpAndSettle();
       await settleDatabase(tester);
-      final inAppBar = find.descendant(
-        of: find.byType(AppBar),
-        matching: find.byType(AppOverflowMenu),
-      );
-      expect(inAppBar, findsOneWidget,
-          reason: 'a screen with an AppBar puts the menu in it');
+      expect(find.byIcon(Icons.more_vert), findsNothing,
+          reason: 'the settings screen carries no menu');
     });
 
-    testWidgets('the sources row carries a library of books, not a pair of scales',
+    testWidgets('the about screen is reached from the More page',
+        (tester) async {
+      await openAbout(tester);
+
+      // The about screen is a *route*, like every other full screen here, so it
+      // has the app's own back arrow rather than being a sheet.
+      expect(find.byType(BackButton), findsOneWidget);
+      expect(find.text(_moreAboutLabel), findsOneWidget);
+    });
+  });
+
+  group('the about screen', () {
+    testWidgets('sources keep a library of books, not a pair of scales',
         (tester) async {
       // **The user's own words: «تعديل اخير: ايقونة الميزان بجانب كلمة المصادر
       // غير مناسبة ابدلها» — the balance icon beside «المصادر» is not
@@ -129,14 +161,15 @@ void main() {
       // them. **A library of books is what that is**: the collection the app's
       // words are read out of, which is exactly what the screen the row opens
       // lists — the dictionary's licence and its three upstream projects.
-      await openOverflowMenu(tester);
+      await openAbout(tester);
+      await scrollTo(tester, find.byKey(_aboutSourcesRow));
 
       expect(find.byIcon(Icons.balance_outlined), findsNothing,
           reason: 'the scales are what the user rejected');
       expect(find.byIcon(Icons.library_books_outlined), findsOneWidget,
           reason: 'the sources row carries a library of books');
 
-      // **And the icon is beside the label**, not somewhere else on the panel.
+      // **And the icon is beside the label**, not somewhere else on the page.
       final row = find
           .ancestor(
             of: find.text(_attributionLabel),
@@ -153,74 +186,10 @@ void main() {
       );
     });
 
-    testWidgets('the button is the same distance from the edge on every '
-        'destination', (tester) async {
-      // **The user's own words: «زر الثلاث نقاط قريب جدا من حافة الشاشة اجعله
-      // كما في الشاشة الرئيسية» — the three-dot button is far too close to the
-      // edge of the screen; make it as it is on the home screen.**
-      //
-      // **Measured, not asserted as a word.** The three destinations with an
-      // `AppBar` put the menu in the bar's `actions` slot, which is flush
-      // against the screen's edge; Home has no `AppBar` and puts it at the end
-      // of the header row, whose own padding is the page's 16 px margin. The
-      // glyph therefore sat **16 logical px** further out on the three `AppBar`
-      // screens than on Home — measured off the committed reference images,
-      // the glyph's centre is at 28 logical px from the edge on Home and at
-      // 11.8 on the More screen.
-      //
-      // **The measurement is of the glyph's own box**, so it is the same
-      // measurement on every screen and it cannot be satisfied by a button
-      // that moved and a glyph that did not.
-      //
-      // **On the phone, not on the test surface.** The complaint is about a
-      // phone, and the app's own reference phone is 360 × 780 logical — the
-      // size `useAPhone` sets. On a wider surface the home screen's header
-      // row has slack in it, and the button sits at the end of that slack, so
-      // the two are not comparable there.
-      useAPhone(tester);
-      await pumpShell(tester, harness.repository);
-
-      final onHome = tester.getTopLeft(find.byIcon(Icons.more_vert)).dx;
-
-      for (final icon in <IconData>[
-        Icons.style_outlined,
-        Icons.check_box_outlined,
-        Icons.apps,
-      ]) {
-        await tester.tap(barDestinationIcon(icon));
-        await tester.pumpAndSettle();
-        await settleDatabase(tester);
-
-        expect(
-          tester.getTopLeft(find.byIcon(Icons.more_vert)).dx,
-          closeTo(onHome, 0.5),
-          reason: 'the destination reached by $icon puts the button where Home '
-              'puts it',
-        );
-      }
-    });
-
-    testWidgets('معلومات التطبيق opens the about screen', (tester) async {
-      // Item 1.
-      await openOverflowMenu(tester);
-      expect(find.text(_appInfoLabel), findsOneWidget);
-      await tester.tap(find.text(_appInfoLabel));
-      await tester.pumpAndSettle();
-
-      expect(find.byType(AppInfoScreen), findsOneWidget);
-      // The about screen is a *route*, like every other full screen here, so it
-      // has the app's own back arrow rather than being a sheet.
-      expect(find.byType(BackButton), findsOneWidget);
-    });
-  });
-
-  group('the about screen', () {
     testWidgets('names the developer the user gave', (tester) async {
       // Item 4. Asserted as a rendered string, not as a constant: the constant
       // would be right whether or not the row were on screen.
-      await openOverflowMenu(tester);
-      await tester.tap(find.text(_appInfoLabel));
-      await tester.pumpAndSettle();
+      await openAbout(tester);
 
       expect(find.text(_developerName), findsOneWidget,
           reason: 'the developer name is on the about screen, not just in a '
@@ -229,9 +198,8 @@ void main() {
     });
 
     testWidgets('reaches the same Telegram chat', (tester) async {
-      await openOverflowMenu(tester);
-      await tester.tap(find.text(_appInfoLabel));
-      await tester.pumpAndSettle();
+      await openAbout(tester);
+      await scrollTo(tester, find.byKey(_aboutTelegramRow));
 
       expect(find.byIcon(Icons.telegram), findsOneWidget,
           reason: 'a Telegram icon, not a generic share glyph');
@@ -250,10 +218,8 @@ void main() {
       // تيلغرام» and then, in the later round, «ايضا ازل تواصل معي على تلغرام يكفي
       // وجودها بالداخل مع معلومات التطبيق». So the Telegram row **moved out of the
       // overflow menu and into the app-info screen**, and this test follows it there.
-      await openOverflowMenu(tester);
-      await tester.tap(find.text(_appInfoLabel));
-      await settleDatabase(tester);
-      expect(find.byType(AppInfoScreen), findsOneWidget);
+      await openAbout(tester);
+      await scrollTo(tester, find.byKey(_aboutTelegramRow));
 
       // The icon is beside the label, which is what "a Telegram entry with a Telegram
       // icon" means in pixels.
@@ -297,23 +263,13 @@ void main() {
       // prove:** the final merged manifest inside a built APK — this round was
       // not permitted to run `flutter build`, so §12's end-to-end re-verification
       // is still outstanding and is recorded as such rather than claimed.
-      const appManifest =
-          'android/app/src/main/AndroidManifest.xml';
+      const appManifest = 'android/app/src/main/AndroidManifest.xml';
 
       // **The plugin's manifest is found through the resolved package config,
-      // not through a path written into the test.**
-      //
-      // It used to name `D:\pub-cache\hosted\pub.dev\url_launcher_android-6.3.33\...`
-      // -- an absolute path on one machine. **A test that names an absolute
-      // path can only pass on the machine that wrote it**, and it did: it was
-      // green locally through every round, and it went red only on the Linux
-      // CI runner, where the file it was asserting about does not exist. The
-      // assertion that was supposed to be the guard on section 12 was asserting
-      // nothing on half the machines that ran it.
-      //
-      // The package config names the version that was actually resolved, so
-      // this is a stronger check than the path was: it cannot drift from the
-      // dependency without going red.
+      // not through a path written into the test.** The package config names
+      // the version that was actually resolved, so this is a stronger check
+      // than the old absolute path was: it cannot drift from the dependency
+      // without going red.
       final pluginManifest = _resolvedManifestOf('url_launcher_android');
       expect(pluginManifest, isNotNull,
           reason: 'url_launcher_android must be in the resolved package config; '
@@ -334,11 +290,14 @@ void main() {
   });
 
   group('the theme choice', () {
-    testWidgets('is a menu of three, not a flip', (tester) async {
+    testWidgets('is a choice of three on the settings screen, not a flip',
+        (tester) async {
       // Item 2. A toggle cannot express "go back to following the system", and
-      // the user is entitled to that — `ThemeMode.system` is a real option.
-      await openOverflowMenu(tester);
+      // the user is entitled to that — `ThemeMode.system` is a real option now
+      // that the overflow menu is gone and its entries live on Settings.
+      await openSettings(tester);
 
+      expect(find.text(_settingsTitle), findsOneWidget);
       for (final label in <String>[_themeSystem, _themeLight, _themeDark]) {
         expect(find.text(label), findsOneWidget,
             reason: '«$label» is offered, not just a flip');
@@ -346,7 +305,7 @@ void main() {
     });
 
     testWidgets('recolours the app when one is chosen', (tester) async {
-      await openOverflowMenu(tester);
+      await openSettings(tester);
       expect(_scaffoldBrightness(tester), Brightness.light);
 
       await tester.tap(find.text(_themeDark));
@@ -358,15 +317,13 @@ void main() {
 
     testWidgets('marks the current choice, and only the current one',
         (tester) async {
-      await openOverflowMenu(tester);
+      await openSettings(tester);
       expect(_checkedThemeLabels(<String>[_themeSystem, _themeLight, _themeDark]),
           <String>[_themeSystem],
           reason: 'nothing stored means the app follows the system');
 
       await tester.tap(find.text(_themeDark));
       await settleDatabase(tester);
-      await tester.tap(threeDotMenu);
-      await tester.pumpAndSettle();
 
       expect(
           _checkedThemeLabels(<String>[_themeSystem, _themeLight, _themeDark]),
@@ -387,9 +344,9 @@ void main() {
       // **Swallowed, and deliberately.** `TestHarness.dispose` closes the
       // database, but the sqflite FFI side can still hold the file when
       // `tearDown` runs, so `deleteSync` intermittently throws
-      // `PathAccessException` â€” a failure of the *cleanup*, not of the thing
-      // under test, and one a mutation run of this file actually hit. The
-      // directory lives under the OS temp root and costs nothing if it lives.
+      // `PathAccessException` — a failure of the *cleanup*, not of the thing
+      // under test. The directory lives under the OS temp root and costs
+      // nothing if it lives.
       addTearDown(() {
         try {
           dir.deleteSync(recursive: true);
@@ -410,8 +367,12 @@ void main() {
         LexiLearnApp(repository: before.repository),
       );
       await settleDatabase(tester);
-      await tester.tap(threeDotMenu);
+      await tester.tap(find.byIcon(Icons.apps));
       await tester.pumpAndSettle();
+      await settleDatabase(tester);
+      await tester.tap(find.byKey(_moreSettingsRow));
+      await tester.pumpAndSettle();
+      await settleDatabase(tester);
       await tester.tap(find.text(_themeDark));
       await settleDatabase(tester);
       expect(_scaffoldBrightness(tester), Brightness.dark,
@@ -470,16 +431,76 @@ void main() {
       expect(tester.takeException(), isNull);
     });
   });
+
+  group('a theme chosen while the stored read is in flight', () {
+    late _GatedSettingsRepository repository;
+    late AppSettingsController controller;
+
+    setUp(() {
+      repository = _GatedSettingsRepository(harness.database);
+      controller = AppSettingsController(repository: repository);
+    });
+
+    tearDown(() => controller.dispose());
+
+    test('a stale stored value cannot overwrite the explicit choice',
+        () async {
+      final load = controller.load();
+      expect(repository.reads, hasLength(1));
+
+      await controller.setMode(ThemeMode.dark);
+      expect(controller.mode, ThemeMode.dark);
+
+      repository.reads.single.complete('light');
+      await load;
+
+      expect(controller.mode, ThemeMode.dark);
+      expect(repository.writes, <String>['dark']);
+    });
+
+    test('a stale null cannot reset the explicit choice to system', () async {
+      final load = controller.load();
+
+      await controller.setMode(ThemeMode.light);
+      repository.reads.single.complete(null);
+      await load;
+
+      expect(controller.mode, ThemeMode.light);
+    });
+
+    test('a load started after the choice still applies', () async {
+      await controller.setMode(ThemeMode.dark);
+
+      final load = controller.load();
+      repository.reads.single.complete('light');
+      await load;
+
+      expect(controller.mode, ThemeMode.light,
+          reason: 'a later reload (e.g. after a backup restore) must win');
+    });
+  });
 }
 
-/// The three-dot control, however it is typed.
-///
-/// `AppOverflowMenu` builds `PopupMenuButton<_MenuValue>` with a **private**
-/// value type, and Dart reifies generics — `find.byType(PopupMenuButton<Object>)`
-/// would not match it, and naming `_MenuValue` is impossible from outside
-/// `lib/ui/settings/`. So the finder is the glyph, which is the thing the user
-/// actually taps and is unambiguous because the app has exactly one menu.
-Finder get threeDotMenu => find.byIcon(Icons.more_vert);
+/// A repository whose theme read is held open until the test completes it, and
+/// whose writes are recorded so the choice can be asserted to have persisted.
+class _GatedSettingsRepository extends VocabRepository {
+  _GatedSettingsRepository(Database database) : super(database: database);
+
+  final List<Completer<String?>> reads = <Completer<String?>>[];
+  final List<String> writes = <String>[];
+
+  @override
+  Future<String?> setting(String key) {
+    final completer = Completer<String?>();
+    reads.add(completer);
+    return completer.future;
+  }
+
+  @override
+  Future<void> setSetting(String key, String value) async {
+    writes.add(value);
+  }
+}
 
 /// The brightness the app is actually rendering in.
 ///
@@ -488,15 +509,18 @@ Finder get threeDotMenu => find.byIcon(Icons.more_vert);
 /// only read the controller would pass while the app stayed light. The shell is
 /// above every destination, so this is the one widget whose theme is the whole
 /// app's.
-Brightness _scaffoldBrightness(WidgetTester tester) =>
-    Theme.of(tester.element(find.byType(HomeShell))).brightness;
+Brightness _scaffoldBrightness(WidgetTester tester) => Theme.of(
+      // `skipOffstage: false` because Settings is a pushed route: the shell is
+      // still mounted beneath it, but the finder would ignore off-stage routes.
+      tester.element(find.byType(HomeShell, skipOffstage: false)),
+    ).brightness;
 
-/// Whether the theme row carrying [label] is drawn with a tick beside it.
+/// Whether the theme option carrying [label] is drawn with a tick beside it.
 ///
-/// Scoped to the row's **nearest** `Row` ancestor rather than to the menu, so a
-/// tick on one row cannot be counted for another. The tick is what the user
-/// actually sees, so it is what is asked about: a row that is built but not
-/// marked is not "chosen".
+/// Scoped to the option's **nearest** `Row` ancestor rather than to the screen,
+/// so a tick on one option cannot be counted for another. The tick is what the
+/// user actually sees, so it is what is asked about: an option that is built
+/// but not marked is not "chosen".
 bool _isChecked(String label) => find
     .descendant(
       of: find.ancestor(of: find.text(label), matching: find.byType(Row)).first,
@@ -505,24 +529,17 @@ bool _isChecked(String label) => find
     .evaluate()
     .isNotEmpty;
 
-/// The theme rows currently ticked, in the order the menu draws them.
+/// The theme options currently ticked, in the order the screen draws them.
 List<String> _checkedThemeLabels(List<String> labels) =>
     <String>[for (final label in labels) if (_isChecked(label)) label];
 
 /// The `AndroidManifest.xml` of a resolved package, found through the package
 /// config rather than through a path written into the test.
 ///
-/// **A path written into a test is a test that can only pass on the machine
-/// that wrote it.** The version of this check that named
-/// `D:\pub-cache\...\url_launcher_android-6.3.33\...` was green on Windows for
-/// every round of this project and red on the Linux CI runner, where the file
-/// it was guarding simply did not exist -- so the guard was guarding nothing on
-/// half the machines that ran it.
-///
 /// The package config names the version that was **actually resolved**, so this
-/// is a stronger check than the hardcoded path was: it cannot drift away from
-/// the dependency without going red. It is also portable, so the same
-/// assertion runs on every platform the project builds on.
+/// cannot drift away from the dependency without going red. It is also
+/// portable, so the same assertion runs on every platform the project builds
+/// on.
 ///
 /// Returns null when the package is not in the config at all -- the caller
 /// asserts on that, because a check that quietly resolves to nothing is the

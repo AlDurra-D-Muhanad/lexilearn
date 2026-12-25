@@ -18,8 +18,8 @@ import 'package:lexilearn/ui/dictionary/dictionary_search_controller.dart';
 import 'package:lexilearn/ui/dictionary/dictionary_word_screen.dart';
 import 'package:lexilearn/ui/favorites/favorites_screen.dart';
 import 'package:lexilearn/ui/home_shell.dart';
+import 'package:lexilearn/ui/packs/pack_picker_sheet.dart';
 import 'package:lexilearn/ui/search/search_controller.dart';
-import 'package:lexilearn/ui/settings/app_overflow_menu.dart';
 import 'package:lexilearn/ui/stats/stats_screen.dart';
 import 'package:lexilearn/ui/theme/app_surface.dart';
 import 'package:lexilearn/ui/wallpaper/nature_photo.dart';
@@ -37,6 +37,7 @@ const String _noResults = 'لا توجد نتائج. جرّب جزءاً من ا
 const String _searchFailed = 'تعذّر البحث.';
 const String _searching = 'جارٍ البحث…';
 const String _preparingDictionary = 'جارٍ تجهيز المعجم…';
+const String _dictionaryUnavailable = 'المعجم غير جاهز للبحث بعد.';
 
 /// **The greeting, in the four runs the reference draws it in.**
 ///
@@ -115,11 +116,9 @@ class HomeScreen extends StatefulWidget {
 
   /// Switches the active pack.
   ///
-  /// Handed to this screen by the shell alongside every other destination, and
-  /// deliberately not called from here yet: the pack picker is Task 13's, and
-  /// inventing a second one on Home would put the same list in two places. What
-  /// Home *does* do with [packKey] is show it — the pill in the header — so the
-  /// screen is visibly scoped to something rather than reading as a dead end.
+  /// Handed to this screen by the shell alongside every other destination.
+  /// Tapping the active pack's name in the header opens a sheet listing every
+  /// installed pack, and choosing another one hands its key back here.
   final ValueChanged<String> onPackSelected;
 
   /// Opens one word. Task 14 points this at `WordDetailScreen`; until then
@@ -244,6 +243,29 @@ class _HomeScreenState extends State<HomeScreen> {
     super.dispose();
   }
 
+  /// Whether the pack picker sheet is already open.
+  ///
+  /// A second tap on the header pill while the sheet is animating in must not
+  /// stack a second sheet on top of the first.
+  bool _packPickerOpen = false;
+
+  /// Opens the pack list and switches to what the user picks.
+  Future<void> _openPackPicker() async {
+    if (_packPickerOpen) return;
+    _packPickerOpen = true;
+    try {
+      final selected = await showPackPickerSheet(
+        context: context,
+        repository: _repository,
+        activePackKey: widget.packKey,
+      );
+      if (!mounted || selected == null || selected == widget.packKey) return;
+      widget.onPackSelected(selected);
+    } finally {
+      _packPickerOpen = false;
+    }
+  }
+
   /// Creates or disposes the dictionary's search, as the engine comes and
   /// goes.
   void _syncDictionarySearch() {
@@ -258,8 +280,19 @@ class _HomeScreenState extends State<HomeScreen> {
       return;
     }
     if (_dictionarySearch != null) return;
-    _dictionarySearch = DictionarySearchController(engine: engine)
+    final controller = DictionarySearchController(engine: engine)
       ..addListener(_onSearchChanged);
+    _dictionarySearch = controller;
+    // **The query typed while the copy was still running is run now.** The
+    // field kept the text, but `_run` deliberately does not send a dictionary
+    // query to the pack fallback while there is no engine, so without this the
+    // body would flip back to the dashboard with the field still full of the
+    // words the user typed and no results ever produced for them.
+    final pending = _field.text;
+    if (widget.packKey == dictionaryPackKey && pending.trim().isNotEmpty) {
+      _debounce?.cancel();
+      controller.search(pending);
+    }
   }
 
   /// The dictionary became ready, or its copy moved on.
@@ -409,9 +442,20 @@ class _HomeScreenState extends State<HomeScreen> {
   /// is the active pack and the pack's own words otherwise. Both are behind
   /// the same 250 ms debounce, so the field behaves the same either way.
   void _run(String value) {
-    final dictionary = _dictionarySearch;
-    if (widget.packKey == dictionaryPackKey && dictionary != null) {
-      dictionary.search(value);
+    if (widget.packKey == dictionaryPackKey) {
+      final dictionary = _dictionarySearch;
+      if (dictionary != null) {
+        dictionary.search(value);
+        return;
+      }
+      // **No engine yet: never send a dictionary query to the pack fallback.**
+      // The dictionary's words live in the separate dictionary database, so
+      // `VocabRepository.search` on `dictionaryPackKey` can only answer an empty
+      // list — which would be shown as «لا توجد نتائج» while the copy is still
+      // running. The query stays in `_field`; `_syncDictionarySearch` re-runs it
+      // the moment the engine arrives. The stale pack search is cleared so the
+      // previous pack's results cannot surface when the user switches away.
+      _search.clear();
       return;
     }
     _search.search(value, packKey: widget.packKey);
@@ -434,9 +478,13 @@ class _HomeScreenState extends State<HomeScreen> {
   /// Decided on the *trimmed* query, because a field holding nothing but spaces
   /// should stay on the dashboard instead of dumping the whole pack.
   bool get _hasQuery {
-    final dictionary = _dictionarySearch;
-    if (widget.packKey == dictionaryPackKey && dictionary != null) {
-      return dictionary.query.trim().isNotEmpty;
+    if (widget.packKey == dictionaryPackKey) {
+      final dictionary = _dictionarySearch;
+      if (dictionary != null) return dictionary.query.trim().isNotEmpty;
+      // The dictionary has no engine yet. A non-empty field is the pending
+      // query, and the results branch explains that the dictionary is still
+      // being prepared rather than running a fallback search that cannot work.
+      return _field.text.trim().isNotEmpty;
     }
     return _search.query.trim().isNotEmpty;
   }
@@ -448,7 +496,7 @@ class _HomeScreenState extends State<HomeScreen> {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: <Widget>[
-            _Header(title: widget.packTitle),
+            _Header(title: widget.packTitle, onPackTap: _openPackPicker),
             const SizedBox(height: AppSpacing.m),
             _SearchField(
               controller: _field,
@@ -513,9 +561,10 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   Widget _results() {
-    final dictionary = _dictionarySearch;
-    if (widget.packKey == dictionaryPackKey && dictionary != null) {
-      return _dictionaryResults(dictionary);
+    if (widget.packKey == dictionaryPackKey) {
+      final dictionary = _dictionarySearch;
+      if (dictionary != null) return _dictionaryResults(dictionary);
+      return _pendingDictionaryResults();
     }
     if (_search.isSearching) {
       return const Center(child: CircularProgressIndicator());
@@ -554,6 +603,39 @@ class _HomeScreenState extends State<HomeScreen> {
         entry: _search.results[index],
         onTap: widget.onOpenWord,
       ),
+    );
+  }
+
+  /// What the results branch shows while the dictionary has no engine yet.
+  ///
+  /// While the copy is running this is the same determinate progress banner the
+  /// dashboard shows — the explanation belongs in the results branch too, not
+  /// only under the dashboard, because typing is exactly when the user is trying
+  /// to search. When no copy is running (the dictionary is idle or its install
+  /// failed) the screen says the dictionary is not ready rather than claiming
+  /// the query matched nothing.
+  Widget _pendingDictionaryResults() {
+    final theme = Theme.of(context);
+    return ListView(
+      padding: const EdgeInsets.fromLTRB(
+        AppSpacing.m,
+        0,
+        AppSpacing.m,
+        AppSpacing.m,
+      ),
+      children: <Widget>[
+        if (_dictionary.isInstalling)
+          _DictionaryProgressBanner(controller: _dictionary)
+        else
+          Padding(
+            padding: const EdgeInsets.all(AppSpacing.l),
+            child: Text(
+              _dictionaryUnavailable,
+              textAlign: TextAlign.center,
+              style: theme.textTheme.bodyMedium,
+            ),
+          ),
+      ],
     );
   }
 
@@ -653,10 +735,13 @@ class _HomeScreenState extends State<HomeScreen> {
 /// looks like once it is inside an Arabic screen. Material's own convention is
 /// followed here, as it is in the golden this file's screen is measured against.
 class _Header extends StatelessWidget {
-  const _Header({required this.title});
+  const _Header({required this.title, required this.onPackTap});
 
   /// The active pack's display name.
   final String title;
+
+  /// Opens the pack list from the active pack's pill.
+  final VoidCallback onPackTap;
 
   @override
   Widget build(BuildContext context) {
@@ -725,35 +810,26 @@ class _Header extends StatelessWidget {
           ),
           const SizedBox(width: AppSpacing.s),
           // **The pill is the one thing in this row that may shrink.** The
-          // greeting is the brand's headline, the mark and the overflow menu
-          // are the artwork's, and the pack's *name* is metadata: a pack the
-          // user imported can have a name of any length, and a name that does
-          // not fit has to be shortened rather than push the row off the
-          // screen. Measured on the artwork's phone: the row is 328 px wide,
-          // the mark and the menu and the gaps take 112 of them, and the
-          // greeting needs the rest.
-          Flexible(child: _PackPill(title: title)),
+          // greeting is the brand's headline, the mark is the artwork's, and
+          // the pack's *name* is metadata: a pack the user imported can have a
+          // name of any length, and a name that does not fit has to be
+          // shortened rather than push the row off the screen. The three-dot
+          // menu used to sit at the end of this row; it was removed with the
+          // rest of the app's overflow buttons and its entries now live on the
+          // More screen.
+          //
+          // **A capped width, not a flex share.** A `Flexible` child takes half
+          // the row's flex space whether it needs it or not, which squeezed
+          // the greeting to half the width even for a short pack name.
+          // Capping the pill's own width lets a short name take only what it
+          // needs and leaves the rest to the greeting, while a long imported
+          // name still ellipsises inside the cap.
+          ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 140),
+            child: _PackPill(title: title, onTap: onPackTap),
+          ),
           const SizedBox(width: AppSpacing.s),
           const _BookMark(),
-          const SizedBox(width: AppSpacing.s),
-          // **The app's overflow menu, and the reason Home is not the only
-          // destination that has one.** The user reported its absence here;
-          // `AppOverflowMenu` records why all four destinations carry it
-          // instead. It goes at the end of this row because this screen has no
-          // `AppBar` and its header already ends with a control-shaped element,
-          // so nothing above or below the fold moves. Pinned by
-          // `test/ui/home_shell_test.dart` → *every destination carries the
-          // overflow menu*.
-          //
-          // **`edgeInset: 0`, and the reason is this row's own padding.** The
-          // header row already carries the page's 16 px margin, so the button
-          // is 16 px from the screen's edge already — the same place the three
-          // `AppBar` destinations put it once they are given the margin the
-          // bar's `actions` slot does not have. The user's own words: «زر
-          // الثلاث نقاط قريب جدا من حافة الشاشة اجعله كما في الشاشة
-          // الرئيسية» — the three-dot button is far too close to the edge of
-          // the screen; make it as it is on the home screen.
-          const AppOverflowMenu(edgeInset: 0),
         ],
       ),
     );
@@ -771,21 +847,24 @@ bool _writesArabic(String value) => value.runes.any(
           (rune >= 0x08A0 && rune <= 0x08FF),
     );
 
-/// The pack this screen is scoped to, named.
-///
-/// Not decoration: `HomeShell` resolves the active pack once and hands the same
-/// key to all four destinations, so this is what proves the screen is reading
-/// that state rather than standing still.
+/// The pack's name, and the door to switching packs.
 ///
 /// **The pack's name, never its key.** The key is `dictionary_en_ar` — a
 /// technical identifier, and this chip is the one place the user read it. The
-/// name is «القاموس الكامل» for the dictionary and the starter set's own
-/// title for the 297-word pack.
+/// name is «القاموس الكامل» for the dictionary and the starter set's own title
+/// for the 297-word pack.
+///
+/// **Tapping it opens the pack list.** The pill used to be inert and the only
+/// way to switch packs was to visit another destination; the user asked for
+/// the switch to be here, on the name they already see at the top of Home.
 class _PackPill extends StatelessWidget {
-  const _PackPill({required this.title});
+  const _PackPill({required this.title, required this.onTap});
 
   /// The pack's display name, or the empty string while it is still resolving.
   final String title;
+
+  /// Opens the pack picker sheet.
+  final VoidCallback onTap;
 
   @override
   Widget build(BuildContext context) {
@@ -798,35 +877,65 @@ class _PackPill extends StatelessWidget {
     // not a decision this widget makes.
     final isArabic = _writesArabic(title);
 
-    return Container(
-      padding: const EdgeInsets.symmetric(
-        horizontal: AppSpacing.s,
-        vertical: AppSpacing.xs,
-      ),
-      decoration: BoxDecoration(
+    return Semantics(
+      button: true,
+      label: 'تبديل الحزمة',
+      child: Material(
+        key: const ValueKey<String>('home-pack-pill'),
         color: isDark ? AppColors.backgroundDark : AppColors.backgroundLight,
-        borderRadius: BorderRadius.circular(AppRadii.pill),
         // **The structure blue, and the rule the identity document states:**
         // the blue is structure rather than accent — the pack chip's outline is
         // one of the three places it is used, beside the card borders and the
         // search field's outline. In light mode the same role is the pale
         // grey, which is the same system inverted.
-        border: Border.all(
-          color: isDark ? AppColors.outlineDark : AppColors.outlineLight,
+        shape: StadiumBorder(
+          side: BorderSide(
+            color: isDark ? AppColors.outlineDark : AppColors.outlineLight,
+          ),
         ),
-      ),
-      child: Text(
-        // The em dash is the shell's start-up window rather than a missing
-        // pack: the key has not been resolved yet, so the name is not known.
-        title.isEmpty ? '—' : title,
-        textDirection: isArabic ? TextDirection.rtl : TextDirection.ltr,
-        // **One line, shortened rather than wrapped.** The name is metadata
-        // and the row has no room for two lines of it.
-        maxLines: 1,
-        overflow: TextOverflow.ellipsis,
-        style: isArabic
-            ? theme.textTheme.bodySmall?.copyWith(color: secondary)
-            : AppText.latin.copyWith(fontSize: 12, color: secondary),
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          onTap: onTap,
+          customBorder: const StadiumBorder(),
+          child: Padding(
+            padding: const EdgeInsetsDirectional.fromSTEB(
+              AppSpacing.s,
+              AppSpacing.xs,
+              AppSpacing.xs,
+              AppSpacing.xs,
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: <Widget>[
+                Flexible(
+                  child: Text(
+                    // The em dash is the shell's start-up window rather than a
+                    // missing pack: the key has not been resolved yet, so the
+                    // name is not known.
+                    title.isEmpty ? '—' : title,
+                    textDirection: isArabic ? TextDirection.rtl : TextDirection.ltr,
+                    // **One line, shortened rather than wrapped.** The name is
+                    // metadata and the row has no room for two lines of it.
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: isArabic
+                        ? theme.textTheme.bodySmall?.copyWith(color: secondary)
+                        : AppText.latin.copyWith(
+                            fontSize: 12,
+                            color: secondary,
+                          ),
+                  ),
+                ),
+                const SizedBox(width: 2),
+                Icon(
+                  Icons.expand_more_rounded,
+                  size: 18,
+                  color: secondary,
+                ),
+              ],
+            ),
+          ),
+        ),
       ),
     );
   }
@@ -1238,6 +1347,19 @@ const double _labelRuleHeight = 2;
 /// The user's artwork draws the grid this way and the brief says why: the quiz
 /// is still one tap away in the bottom bar, so the quiz's old place is worth
 /// more as a door to the words the user typed themselves.
+/// The four quick-launch tiles' copy, in reading order.
+///
+/// Named once because the grid measures these very strings to decide its row
+/// height, and a second copy of the copy would let the measurement drift from
+/// the tiles it measures.
+const List<({String title, String subtitle})> _quickLaunchSpecs =
+    <({String title, String subtitle})>[
+  (title: customDictionaryTitle, subtitle: 'أنشئ قاموسك الخاص'),
+  (title: 'بطاقات التعلم', subtitle: 'ابدأ الآن'),
+  (title: 'إحصائياتك', subtitle: 'تقدمك وإنجازك'),
+  (title: 'المفضلة', subtitle: 'كلماتك المفضلة'),
+];
+
 class _QuickLaunchGrid extends StatelessWidget {
   const _QuickLaunchGrid({
     required this.packKey,
@@ -1261,89 +1383,165 @@ class _QuickLaunchGrid extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return GridView.count(
-      crossAxisCount: 2,
-      shrinkWrap: true,
-      physics: const NeverScrollableScrollPhysics(),
-      mainAxisSpacing: AppSpacing.m,
-      crossAxisSpacing: AppSpacing.m,
-      // Square-ish, as the artwork draws them, and short enough that four of
-      // them plus the card fit a phone without the whole body scrolling.
-      childAspectRatio: 1.15,
-      children: <Widget>[
-        _QuickLaunchTile(
-          // **The artwork's own glyph for this tile is a gold plus** — the
-          // action is "add to your own dictionary", not "read the dictionary".
-          // The book belongs to the landing screen and to the bar's dictionary
-          // chip; copying it here would make two doors look like one.
-          icon: Icons.add_rounded,
-          iconColor: AppColors.accentInk(
-            Theme.of(context).brightness == Brightness.dark,
-          ),
-          title: customDictionaryTitle,
-          subtitle: 'أنشئ قاموسك الخاص',
-          onTap: () => Navigator.of(context).push(MaterialPageRoute<void>(
-            builder: (_) => const CustomDictionaryScreen(),
-          )),
-        ),
-        _QuickLaunchTile(
-          // **The reference's own glyph for this tile**: a tilted card, drawn in
-          // outline — the same glyph the reference's bottom bar uses for
-          // `البطاقات`, which is the app's `Icons.style_outlined` too. The old
-          // `auto_stories_rounded` was a filled open book, which is neither the
-          // reference's shape nor its weight.
-          icon: Icons.style_outlined,
-          iconColor: AppColors.accentInk(
-            Theme.of(context).brightness == Brightness.dark,
-          ),
-          title: 'بطاقات التعلم',
-          subtitle: 'ابدأ الآن',
-          onTap: () => _goToTab(context, 1),
-        ),
-        _QuickLaunchTile(
-          // **The reference draws three solid bars**, not a line with sparkles.
-          icon: Icons.bar_chart_rounded,
-          iconColor: AppColors.accentInk(
-            Theme.of(context).brightness == Brightness.dark,
-          ),
-          title: 'إحصائياتك',
-          subtitle: 'تقدمك وإنجازك',
-          // Pushed, not a bar selection — and this is a decision, not a gap.
-          // The artwork's bar draws exactly four destinations (الرئيسية,
-          // البطاقات, الاختبارات, المزيد) in the light phone and again in the
-          // dark one, with no statistics item in either, so index 3 is المزيد
-          // and routing statistics through it would be reaching Stats by way of
-          // a screen the user never asked for. The artwork *does* draw a fourth
-          // Home tile carrying the bar-chart glyph, which is this one, so the
-          // screen is a route pushed from the grid. See
-          // `docs/design/style-direction.md` → Navigation, and
-          // `lib/ui/stats/stats_screen.dart`.
-          onTap: () => Navigator.of(context).push(MaterialPageRoute<void>(
-                builder: (_) => StatsScreen(packKey: packKey),
-              )),
-        ),
-        _QuickLaunchTile(
-          // **The reference draws an outlined heart**, not a filled one.
-          icon: Icons.favorite_outlined,
-          iconColor: AppColors.accentInk(
-            Theme.of(context).brightness == Brightness.dark,
-          ),
-          title: 'المفضلة',
-          subtitle: 'كلماتك المفضلة',
-          onTap: () => Navigator.of(context).push(MaterialPageRoute<void>(
-            builder: (_) => FavoritesScreen(
-              packKey: packKey,
-              // The shell's handler, not a no-op. Task 14's fix round: this line
-              // was `onOpenWord: (_) {}`, so tapping a saved word did **nothing** -
-              // and this tile is the only place in the app that builds a
-              // `FavoritesScreen`. Pinned by
-              // `test/ui/favorites_screen_test.dart` -> *tapping a row from Home
-              // opens the word detail*.
-              onOpenWord: onOpenWord,
+    final theme = Theme.of(context);
+    final titleStyle = theme.textTheme.titleSmall;
+    final subtitleStyle = theme.textTheme.bodySmall;
+
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final textScaler = MediaQuery.textScalerOf(context);
+        final direction = Directionality.of(context);
+        // The grid's own geometry, read here so the height can be derived from
+        // the same width the tiles will actually get.
+        final tileWidth = constraints.maxWidth.isFinite
+            ? (constraints.maxWidth - AppSpacing.m) / 2
+            : 0.0;
+        // The tile's content box is `tileWidth` minus the 16-dp padding on each
+        // side **and the surface's 1-px hairline on each edge** — `AppSurface`
+        // draws that border outside its child, so a measurement that forgot it
+        // left the tile short by exactly 2 px at a large text scale.
+        final textWidth = max(0.0, tileWidth - AppSpacing.m * 2 - 2.0);
+
+        // A single-line run's laid-out height at the current text scale.
+        double lineHeight(String sample, TextStyle? style, double maxWidth) {
+          final painter = TextPainter(
+            text: TextSpan(text: sample, style: style),
+            textDirection: direction,
+            textScaler: textScaler,
+            maxLines: 1,
+            ellipsis: '…',
+          )..layout(maxWidth: maxWidth);
+          final height = painter.height;
+          painter.dispose();
+          return height;
+        }
+
+        // The tile's own content: padding, badge, gaps, the title row (the
+        // title or the chevron, whichever is taller) and the subtitle. Taking
+        // the tallest of the four keeps every tile in the grid the same height.
+        double contentHeight = 0;
+        for (final spec in _quickLaunchSpecs) {
+          final titleHeight = max(
+            lineHeight(
+              spec.title,
+              titleStyle,
+              max(0.0, textWidth - 20 - AppSpacing.xs),
             ),
-          )),
-        ),
-      ],
+            20.0,
+          );
+          final subtitleHeight = lineHeight(
+            spec.subtitle,
+            subtitleStyle,
+            textWidth,
+          );
+          final needed = AppSpacing.m * 2 +
+              // The hairline border on the top and bottom edges.
+              2.0 +
+              48 +
+              AppSpacing.s +
+              titleHeight +
+              AppSpacing.xs +
+              subtitleHeight;
+          if (needed > contentHeight) contentHeight = needed;
+        }
+
+        // **Square-ish at the default text size, and never shorter than its
+        // own content.** A fixed aspect ratio clipped the title and subtitle
+        // once the user's text scale grew; `mainAxisExtent` lets the tiles grow
+        // with the text while keeping the artwork's 1.15 ratio as the floor.
+        final aspectHeight = tileWidth > 0 ? tileWidth / 1.15 : 0.0;
+        final extent = aspectHeight >= contentHeight
+            ? aspectHeight
+            : contentHeight.ceilToDouble();
+
+        return GridView(
+          shrinkWrap: true,
+          physics: const NeverScrollableScrollPhysics(),
+          gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+            crossAxisCount: 2,
+            mainAxisSpacing: AppSpacing.m,
+            crossAxisSpacing: AppSpacing.m,
+            mainAxisExtent: extent,
+          ),
+          children: <Widget>[
+            _QuickLaunchTile(
+              // **The artwork's own glyph for this tile is a gold plus** — the
+              // action is "add to your own dictionary", not "read the
+              // dictionary". The book belongs to the landing screen and to the
+              // bar's dictionary chip; copying it here would make two doors
+              // look like one.
+              icon: Icons.add_rounded,
+              iconColor: AppColors.accentInk(
+                theme.brightness == Brightness.dark,
+              ),
+              title: _quickLaunchSpecs[0].title,
+              subtitle: _quickLaunchSpecs[0].subtitle,
+              onTap: () => Navigator.of(context).push(MaterialPageRoute<void>(
+                builder: (_) => const CustomDictionaryScreen(),
+              )),
+            ),
+            _QuickLaunchTile(
+              // **The reference's own glyph for this tile**: a tilted card,
+              // drawn in outline — the same glyph the reference's bottom bar
+              // uses for `البطاقات`, which is the app's
+              // `Icons.style_outlined` too. The old `auto_stories_rounded` was
+              // a filled open book, which is neither the reference's shape nor
+              // its weight.
+              icon: Icons.style_outlined,
+              iconColor: AppColors.accentInk(
+                theme.brightness == Brightness.dark,
+              ),
+              title: _quickLaunchSpecs[1].title,
+              subtitle: _quickLaunchSpecs[1].subtitle,
+              onTap: () => _goToTab(context, 1),
+            ),
+            _QuickLaunchTile(
+              // **The reference draws three solid bars**, not a line with
+              // sparkles.
+              icon: Icons.bar_chart_rounded,
+              iconColor: AppColors.accentInk(
+                theme.brightness == Brightness.dark,
+              ),
+              title: _quickLaunchSpecs[2].title,
+              subtitle: _quickLaunchSpecs[2].subtitle,
+              // Pushed, not a bar selection — and this is a decision, not a
+              // gap. The artwork's bar draws exactly four destinations
+              // (الرئيسية, البطاقات, الاختبارات, المزيد) in the light phone and
+              // again in the dark one, with no statistics item in either, so
+              // index 3 is المزيد and routing statistics through it would be
+              // reaching Stats by way of a screen the user never asked for. The
+              // artwork *does* draw a fourth Home tile carrying the bar-chart
+              // glyph, which is this one, so the screen is a route pushed from
+              // the grid. See `docs/design/style-direction.md` → Navigation,
+              // and `lib/ui/stats/stats_screen.dart`.
+              onTap: () => Navigator.of(context).push(MaterialPageRoute<void>(
+                    builder: (_) => StatsScreen(packKey: packKey),
+                  )),
+            ),
+            _QuickLaunchTile(
+              // **The reference draws an outlined heart**, not a filled one.
+              icon: Icons.favorite_outlined,
+              iconColor: AppColors.accentInk(
+                theme.brightness == Brightness.dark,
+              ),
+              title: _quickLaunchSpecs[3].title,
+              subtitle: _quickLaunchSpecs[3].subtitle,
+              onTap: () => Navigator.of(context).push(MaterialPageRoute<void>(
+                builder: (_) => FavoritesScreen(
+                  packKey: packKey,
+                  // The shell's handler, not a no-op. Task 14's fix round: this
+                  // line was `onOpenWord: (_) {}`, so tapping a saved word did
+                  // **nothing** - and this tile is the only place in the app
+                  // that builds a `FavoritesScreen`. Pinned by
+                  // `test/ui/favorites_screen_test.dart` -> *tapping a row from
+                  // Home opens the word detail*.
+                  onOpenWord: onOpenWord,
+                ),
+              )),
+            ),
+          ],
+        );
+      },
     );
   }
 }
@@ -1390,65 +1588,71 @@ class _QuickLaunchTile extends StatelessWidget {
       container: true,
       button: true,
       label: title,
+      // **Zero outer padding, with the padding inside the `InkWell`.** The
+      // pressed wash has to fill the whole tile — padding outside the ink made
+      // the highlight sit inset inside its own card.
       child: AppSurface(
-        padding: const EdgeInsets.all(AppSpacing.m),
+        padding: EdgeInsets.zero,
         child: InkWell(
           onTap: onTap,
-          borderRadius: radius,
+          customBorder: RoundedRectangleBorder(borderRadius: radius),
           // **A `Column`, and not a `Stack`.** The reference's chevron is on the
           // title's own line, at the far end of it — so the title and the
           // chevron are one row, and the badge and the subtitle are rows of
           // their own. The old layout centred every line and floated the
           // chevron in a `Stack` against the tile's edge, which is neither the
           // reference's arrangement nor this one's.
-          child: Column(
-            mainAxisAlignment: MainAxisAlignment.center,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: <Widget>[
-              _TileBadge(icon: icon, colour: iconColor),
-              const SizedBox(height: AppSpacing.s),
-              Row(
-                children: <Widget>[
-                  // **Flexible, and not Expanded.** The title's box has to be
-                  // the width of its own ink, so that the box a test taps is
-                  // the text and not an empty gap beside it — and so that the
-                  // row's free space falls between the title and the chevron,
-                  // which is where the reference puts it.
-                  Flexible(
-                    child: Text(
-                      title,
-                      textAlign: TextAlign.start,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: theme.textTheme.titleSmall,
+          child: Padding(
+            padding: const EdgeInsets.all(AppSpacing.m),
+            child: Column(
+              mainAxisAlignment: MainAxisAlignment.center,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                _TileBadge(icon: icon, colour: iconColor),
+                const SizedBox(height: AppSpacing.s),
+                Row(
+                  children: <Widget>[
+                    // **Flexible, and not Expanded.** The title's box has to be
+                    // the width of its own ink, so that the box a test taps is
+                    // the text and not an empty gap beside it — and so that the
+                    // row's free space falls between the title and the chevron,
+                    // which is where the reference puts it.
+                    Flexible(
+                      child: Text(
+                        title,
+                        textAlign: TextAlign.start,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: theme.textTheme.titleSmall,
+                      ),
                     ),
-                  ),
-                  const SizedBox(width: AppSpacing.xs),
-                  // **The chevron, on the trailing side.**
-                  //
-                  // The reference draws it pointing along the reading
-                  // direction, on the side the reading finishes. This app reads
-                  // right to left, so the trailing side is the **left** and the
-                  // glyph points left — the mirror of the mock's own `›`, which
-                  // is a left-to-right mock and therefore has it on its right.
-                  Icon(
-                    Icons.chevron_left_rounded,
-                    size: 20,
-                    // The gold, as ink, where the mode can carry it: the
-                    // reference draws the tile's chevron in the brand's accent.
-                    color: AppColors.accentInk(isDark),
-                  ),
-                ],
-              ),
-              const SizedBox(height: AppSpacing.xs),
-              Text(
-                subtitle,
-                textAlign: TextAlign.start,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: theme.textTheme.bodySmall?.copyWith(color: secondary),
-              ),
-            ],
+                    const SizedBox(width: AppSpacing.xs),
+                    // **The chevron, on the trailing side.**
+                    //
+                    // The reference draws it pointing along the reading
+                    // direction, on the side the reading finishes. This app reads
+                    // right to left, so the trailing side is the **left** and the
+                    // glyph points left — the mirror of the mock's own `›`, which
+                    // is a left-to-right mock and therefore has it on its right.
+                    Icon(
+                      Icons.chevron_left_rounded,
+                      size: 20,
+                      // The gold, as ink, where the mode can carry it: the
+                      // reference draws the tile's chevron in the brand's accent.
+                      color: AppColors.accentInk(isDark),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: AppSpacing.xs),
+                Text(
+                  subtitle,
+                  textAlign: TextAlign.start,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: theme.textTheme.bodySmall?.copyWith(color: secondary),
+                ),
+              ],
+            ),
           ),
         ),
       ),
@@ -1528,6 +1732,9 @@ class _DictionaryRow extends StatelessWidget {
       title: Text(
         entry.word,
         textDirection: TextDirection.ltr,
+        // The row reads right to left; an LTR run aligned to its own `start`
+        // would sit against the wrong edge of the row's full-width box.
+        textAlign: TextAlign.right,
         style: AppText.latin,
       ),
       subtitle: Column(
@@ -1539,6 +1746,7 @@ class _DictionaryRow extends StatelessWidget {
             Text(
               entry.ipa!,
               textDirection: TextDirection.ltr,
+              textAlign: TextAlign.right,
               style: AppText.latin.copyWith(fontSize: AppText.caption, color: secondary),
             ),
         ],
@@ -1591,8 +1799,15 @@ class _DictionaryProgressBanner extends StatelessWidget {
             child: LinearProgressIndicator(
               value: controller.progress,
               minHeight: 6,
+              // **A visible track and the mode's accent as the fill.** The
+              // track used to be the card's own surface, so the unfilled part
+              // of the bar was invisible; the fill now follows the same rule as
+              // the flashcards and quiz bars (`accentInk`).
               backgroundColor:
-                  isDark ? AppColors.surfaceDark : AppColors.surfaceLight,
+                  isDark ? AppColors.borderDark : AppColors.borderLight,
+              valueColor: AlwaysStoppedAnimation<Color>(
+                AppColors.accentInk(isDark),
+              ),
             ),
           ),
         ],
@@ -1617,6 +1832,10 @@ class _EntryRow extends StatelessWidget {  const _EntryRow({required this.entry,
       title: Text(
         entry.term,
         textDirection: TextDirection.ltr,
+        // Right-aligned, like the Arabic translations under it: LTR decides how
+        // the run is shaped and ordered, not which edge of an RTL row it sits
+        // against.
+        textAlign: TextAlign.right,
         style: AppText.latin,
       ),
       subtitle: Column(
@@ -1631,6 +1850,7 @@ class _EntryRow extends StatelessWidget {  const _EntryRow({required this.entry,
             Text(
               entry.note,
               textDirection: TextDirection.ltr,
+              textAlign: TextAlign.right,
               style: AppText.latin.merge(theme.textTheme.bodySmall),
             ),
         ],

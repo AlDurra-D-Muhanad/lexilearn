@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:lexilearn/data/dictionary/dictionary_models.dart';
+import 'package:lexilearn/design/design_tokens.dart';
 import 'package:lexilearn/ui/dictionary/attribution_screen.dart';
 import 'package:lexilearn/ui/link/external_link.dart';
 import 'package:lexilearn/ui/theme/app_theme.dart';
@@ -32,6 +33,7 @@ void main() {
   Future<void> pumpAttribution(
     WidgetTester tester, {
     OpenExternalUrl? openUrl,
+    Brightness brightness = Brightness.light,
   }) async {
     tester.view.physicalSize = const Size(1080, 2340);
     tester.view.devicePixelRatio = 3.0;
@@ -41,7 +43,9 @@ void main() {
       Provider<OpenExternalUrl>.value(
         value: openUrl ?? (Uri url) async => false,
         child: MaterialApp(
-          theme: AppTheme.light(),
+          theme: brightness == Brightness.dark
+              ? AppTheme.dark()
+              : AppTheme.light(),
           home: AttributionScreen(attribution: attribution),
         ),
       ),
@@ -93,6 +97,21 @@ void main() {
       find.text('https://github.com/DanielGregorini/koreader-dicts'),
       findsOneWidget,
     );
+  });
+
+  testWidgets('the dictionary title takes accent ink, not raw gold, in both modes',
+      (tester) async {
+    for (final brightness in Brightness.values) {
+      await pumpAttribution(tester, brightness: brightness);
+      final isDark = brightness == Brightness.dark;
+      final title = tester.widget<Text>(find.text(attribution.name));
+      expect(title.style?.color, AppColors.accentInk(isDark),
+          reason: 'the title in $brightness');
+      if (!isDark) {
+        expect(title.style?.color, isNot(AppColors.gold),
+            reason: 'gold is a fill, never ink on the light surface');
+      }
+    }
   });
 
   testWidgets('the counts are on the screen', (tester) async {

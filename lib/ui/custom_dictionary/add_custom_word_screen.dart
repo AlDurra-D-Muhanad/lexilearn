@@ -2,7 +2,6 @@ import 'package:flutter/material.dart';
 import 'package:lexilearn/data/vocab_repository.dart';
 import 'package:lexilearn/design/design_tokens.dart';
 import 'package:lexilearn/domain/custom_dictionary.dart';
-import 'package:lexilearn/ui/settings/app_overflow_menu.dart';
 import 'package:lexilearn/ui/theme/app_surface.dart';
 import 'package:lexilearn/ui/theme/app_verdict_colors.dart';
 import 'package:provider/provider.dart';
@@ -46,9 +45,9 @@ const Key _meaningFieldKey = ValueKey<String>('custom-meaning-field');
 /// The success dialog is therefore awaited, and the clearing happens when it
 /// closes.
 ///
-/// **The overflow menu is the drawing's, and it sits at the top-left.** In this
-/// right-to-left app that is the `AppBar`'s actions side, so `AppOverflowMenu`
-/// is the same control the four bar destinations carry and not a second menu.
+/// **The overflow menu is gone.** The drawing put a three-dot control at the
+/// top-left, and it has been removed app-wide; its entries now live on the More
+/// screen, so this header carries only the back chevron and the title.
 class AddCustomWordScreen extends StatefulWidget {
   const AddCustomWordScreen({super.key});
 
@@ -168,9 +167,8 @@ class _AddCustomWordScreenState extends State<AddCustomWordScreen> {
                 Icons.check_circle_rounded,
                 size: 56,
                 // The app's green ink for this brightness — the same value
-                // the quiz's right-answer tick and the overflow menu's
-                // check use, through the verdict extension rather than a
-                // second spelling of it.
+                // the quiz's right-answer tick uses, through the verdict
+                // extension rather than a second spelling of it.
                 color: AppVerdictColors.of(dialogContext).correctBorder,
               ),
               const SizedBox(height: AppSpacing.m),
@@ -350,14 +348,15 @@ class _AddCustomWordScreenState extends State<AddCustomWordScreen> {
   }
 }
 
-/// The back chevron, the menu, and the screen's title.
+/// The back chevron and the screen's title.
 ///
 /// **The title sits against the start edge — the right in this app — and is
 /// scaled down rather than cut off.** The drawing prints `إنشاء قاموسك الخاص`
 /// in full; at `headlineSmall` it is a little wider than the space the back
-/// control and the menu leave on a 360-dp phone, and an ellipsis there reads as
-/// a broken heading. `FittedBox` shrinks it by the few pixels needed and leaves
-/// it alone when it fits.
+/// control leaves on a 360-dp phone, and an ellipsis there reads as a broken
+/// heading. `FittedBox` shrinks it by the few pixels needed and leaves it alone
+/// when it fits. The drawing's ellipsis used to sit at the end of this row; the
+/// overflow menu was removed app-wide and its entries now live on More.
 class _Header extends StatelessWidget {
   const _Header();
 
@@ -365,13 +364,15 @@ class _Header extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
 
-    return SizedBox(
-      height: 56,
+    // 56 dp is the drawing's minimum, not a fixed box: the header grows with
+    // the text scale instead of clipping.
+    return ConstrainedBox(
+      constraints: const BoxConstraints(minHeight: 56),
       child: Stack(
         alignment: Alignment.center,
         children: <Widget>[
           Padding(
-            padding: const EdgeInsetsDirectional.only(start: 64, end: 64),
+            padding: const EdgeInsetsDirectional.only(start: 48, end: AppSpacing.m),
             child: Align(
               alignment: AlignmentDirectional.centerStart,
               child: FittedBox(
@@ -392,13 +393,6 @@ class _Header extends StatelessWidget {
               onPressed: () => _maybePop(context),
               icon: const Icon(Icons.chevron_right_rounded, size: 32),
             ),
-          ),
-          // The drawing's ellipsis is on the physical left, which is the end
-          // side in this app. The menu brings its own 16 px edge inset, so the
-          // glyph lands where Home's does.
-          const Align(
-            alignment: AlignmentDirectional.centerEnd,
-            child: AppOverflowMenu(),
           ),
         ],
       ),

@@ -125,6 +125,19 @@ void main() {
   // so the heart cannot be answered without it" — was a claim with nothing
   // behind it. Two packs, the **same entry id** in both, so only the pack key can
   // tell them apart.
+  test('count counts every saved word across packs, without resolving entries',
+      () async {
+    await _insertPack(db, packKey: 'p1');
+    await _insertPack(db, packKey: 'p2');
+    expect(await dao.count(), 0);
+    await dao.toggle(packKey: 'p1', entryId: 'a', isFavorite: true);
+    await dao.toggle(packKey: 'p1', entryId: 'b', isFavorite: true);
+    await dao.toggle(packKey: 'p2', entryId: 'a', isFavorite: true);
+    expect(await dao.count(), 3);
+    await dao.toggle(packKey: 'p1', entryId: 'a', isFavorite: false);
+    expect(await dao.count(), 2);
+  });
+
   test('isFavorite is scoped to its pack, not just to the entry id', () async {
     await _insertPack(db, packKey: 'p1');
     await _insertPack(db, packKey: 'p2');

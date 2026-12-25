@@ -1,12 +1,9 @@
 import 'package:flutter/material.dart';
 import 'package:lexilearn/data/vocab_repository.dart';
+import 'package:lexilearn/domain/backup_document.dart';
 
-/// The key the theme choice is stored under.
-///
-/// One constant, so the string that reaches SQLite is written once. A test that
-/// read the row out of the database by hand would otherwise be quoting a second
-/// copy of it.
-const String themeModeSettingKey = 'theme_mode';
+export 'package:lexilearn/domain/backup_document.dart'
+    show themeModeSettingKey, themeModeSettingValues;
 
 /// The stored spelling of [ThemeMode.system], [ThemeMode.light] and
 /// [ThemeMode.dark].
@@ -68,11 +65,10 @@ ThemeMode? themeModeFromSetting(String? stored) {
 /// **The claim is about this class, not about the app surviving an unreadable
 /// database**, and the difference is measured rather than assumed. That test was
 /// first written against the whole app over a closed database and threw — not
-/// from this read, but from `HomeShell._loadActivePack`, which issues its own
-/// unguarded query from `initState`. So "the app starts anyway" is false today
-/// for a reason that has nothing to do with the theme, and widening this comment
-/// to claim it would be a comment asserting a falsehood. Guarding the shell's own
-/// read is a separate task and is not this file's.
+/// from this read, but from `HomeShell._loadActivePack`, which issued its own
+/// unguarded query from `initState`. That startup read is now guarded in
+/// `HomeShell`, so a closed database no longer throws out of `initState` from
+/// there either. This controller's read remains silent and never throws.
 class AppSettingsController extends ChangeNotifier {
   /// [_repository] is an initializing formal, which `prefer_initializing_formals`
   /// asks for and which changes no call site: on a **named** parameter Dart
@@ -85,6 +81,16 @@ class AppSettingsController extends ChangeNotifier {
 
   ThemeMode _mode = ThemeMode.system;
 
+  /// Incremented every time the user chooses a mode.
+  ///
+  /// **A read that started before the choice must not overwrite it.** [load]
+  /// awaits SQLite; the user can tap a mode while that read is in flight, and
+  /// the stored value it eventually returns is older than the choice already on
+  /// screen. Capturing this counter before the await and discarding the result
+  /// if it moved makes the explicit choice win, while a later [load] (after a
+  /// backup restore, say) still applies because it captures the new value.
+  int _writeGeneration = 0;
+
   /// Set in [dispose]. See [_notifyIfAlive].
   bool _disposed = false;
 
@@ -96,12 +102,20 @@ class AppSettingsController extends ChangeNotifier {
   /// Never awaited by the widget that fires it — see the class doc for why the
   /// first frame does not wait on it.
   Future<void> load() async {
+    final generation = _writeGeneration;
     try {
       final stored = await _repository.setting(themeModeSettingKey);
-      // Absent, unreadable and unrecognised all land here as null, and all three
-      // mean the same thing to a user: they never picked.
-      final storedMode = themeModeFromSetting(stored);
-      if (storedMode == null || storedMode == _mode) return;
+      // The user chose a mode while this read was in flight. That choice is
+      // newer than what was on disk when the read started, so do not clobber
+      // it with the stale value.
+      if (generation != _writeGeneration) return;
+      // Absent, unreadable and unrecognised all mean "never chosen", which is
+      // [ThemeMode.system]. Returning to system rather than leaving the old
+      // value in place matters after a restore: a backup with no theme setting
+      // must clear a dark session on the target device, not leave it dark.
+      final storedMode =
+          themeModeFromSetting(stored) ?? ThemeMode.system;
+      if (storedMode == _mode) return;
       _mode = storedMode;
       _notifyIfAlive();
     } on Object {
@@ -121,6 +135,7 @@ class AppSettingsController extends ChangeNotifier {
   /// stated rather than left to be discovered.
   Future<void> setMode(ThemeMode mode) async {
     if (mode == _mode) return;
+    _writeGeneration++;
     _mode = mode;
     _notifyIfAlive();
     try {

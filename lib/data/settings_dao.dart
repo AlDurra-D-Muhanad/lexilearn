@@ -13,17 +13,22 @@ import 'package:sqflite/sqflite.dart';
 /// §12's privacy review has to reason about. One table and one DAO is cheaper than
 /// any of those.
 ///
-/// **No `executor` parameter, deliberately, and this is the same reasoning
-/// `FavoriteDao`'s class doc records for `toggle`.** §3 asks for an `executor` on
-/// every DAO method that *can* be called from inside a transaction. Nothing calls
-/// this one from one: the only callers are `AppSettingsController`, which reads
-/// and writes from `initState` and from a menu tap. A parameter nobody
-/// exercises is untested surface pretending to be a guarantee — so the two
-/// methods take the database and nothing else.
+/// **`write` and `delete` take an `executor`, and `read` deliberately does
+/// not.** The first version of this DAO had no transaction handle on any
+/// method, because the only callers were `AppSettingsController`'s reads and
+/// writes. Backup restore changed that: `importBackupJson` now replaces the
+/// stored theme inside its transaction, so [write] and [delete] are called
+/// from inside one and must join it or wait on its SQLite lock (see
+/// `docs/engineering-standards.md` §3). [read] is still only ever called
+/// outside a transaction, and a parameter nobody exercises is untested surface
+/// pretending to be a guarantee.
 ///
 /// **Writes are absolute and idempotent.** [write] sets the value rather than
 /// appending, so choosing `داكن` twice leaves one row, and `null` from [read] is
 /// the honest answer for "the user has never chosen" rather than a guess.
+/// [delete] removes a key, which is how a restore whose backup carries no theme
+/// returns the device to "never chosen" instead of leaving the previous
+/// phone's choice behind.
 class SettingsDao {
   const SettingsDao(this._db);
 
@@ -44,10 +49,27 @@ class SettingsDao {
   /// Stores [value] under [key], replacing whatever was there.
   ///
   /// `ConflictAlgorithm.replace` on a primary key of `key` alone, which is what
-  /// makes this idempotent — see the class doc.
-  Future<void> write(String key, String value) => _db.insert(
+  /// makes this idempotent — see the class doc. [executor] joins the caller's
+  /// transaction when a restore writes the backed-up theme atomically.
+  Future<void> write(
+    String key,
+    String value, {
+    DatabaseExecutor? executor,
+  }) =>
+      (executor ?? _db).insert(
         'settings',
         <String, Object?>{'key': key, 'value': value},
         conflictAlgorithm: ConflictAlgorithm.replace,
+      );
+
+  /// Removes [key], if it exists, returning how many rows went.
+  ///
+  /// [executor] joins the caller's transaction, for the same reason [write]
+  /// has one.
+  Future<int> delete(String key, {DatabaseExecutor? executor}) =>
+      (executor ?? _db).delete(
+        'settings',
+        where: 'key = ?',
+        whereArgs: <Object?>[key],
       );
 }

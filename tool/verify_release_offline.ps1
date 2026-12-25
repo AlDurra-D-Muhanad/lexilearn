@@ -122,19 +122,33 @@ if ($aapt2) {
 # --------------------------------------- check 2: raw byte scan (independent of aapt2)
 Write-Host "check 2    : raw UTF-16LE byte scan of the APK" -ForegroundColor Cyan
 $bytes = [System.IO.File]::ReadAllBytes($apk)
+# The scan is the same byte-by-byte search as before, compiled so a 30 MB APK
+# takes milliseconds instead of the PowerShell interpreter's minutes. It still
+# reads the raw APK bytes with no aapt2 and no AXML parser.
+if (-not ('LexiLearn.ReleaseByteScan' -as [type])) {
+  Add-Type -TypeDefinition @'
+using System;
+using System.Text;
+namespace LexiLearn {
+  public static class ReleaseByteScan {
+    public static bool ContainsUtf16Le(byte[] haystack, string text) {
+      byte[] needle = Encoding.Unicode.GetBytes(text);
+      int last = haystack.Length - needle.Length;
+      for (int i = 0; i <= last; i++) {
+        if (haystack[i] != needle[0]) continue;
+        int j = 1;
+        while (j < needle.Length && haystack[i + j] == needle[j]) j++;
+        if (j == needle.Length) return true;
+      }
+      return false;
+    }
+  }
+}
+'@
+}
 $found2 = @()
 foreach ($f in $forbidden) {
-  $needle = [System.Text.Encoding]::Unicode.GetBytes($f)
-  $hit = $false
-  for ($i = 0; $i -le ($bytes.Length - $needle.Length); $i++) {
-    if ($bytes[$i] -ne $needle[0]) { continue }
-    $match = $true
-    for ($j = 1; $j -lt $needle.Length; $j++) {
-      if ($bytes[$i + $j] -ne $needle[$j]) { $match = $false; break }
-    }
-    if ($match) { $hit = $true; break }
-  }
-  if ($hit) { $found2 += $f }
+  if ([LexiLearn.ReleaseByteScan]::ContainsUtf16Le($bytes, $f)) { $found2 += $f }
 }
 if ($found2.Count -eq 0) {
   Write-Host "             none of the four appear anywhere in the artefact" -ForegroundColor Green

@@ -1,13 +1,51 @@
 import 'dart:math';
 
 import 'package:flutter_test/flutter_test.dart';
-import 'package:lexilearn/domain/pack_codec.dart';
+import 'package:lexilearn/data/pack_dao.dart';
+import 'package:lexilearn/data/vocab_repository.dart';
 import 'package:lexilearn/domain/quiz_question.dart';
 import 'package:lexilearn/domain/vocab_entry.dart';
 import 'package:lexilearn/domain/vocab_pack.dart';
 import 'package:lexilearn/ui/quiz/quiz_controller.dart';
+import 'package:sqflite/sqflite.dart' show Database;
 
 import '../helpers/test_env.dart';
+
+/// A repository whose two quiz writes fail the way a closed database does.
+///
+/// **The theme is `StateError`, not `Exception`.** A database closed underneath
+/// a write still in flight throws a bad-*state* error, so a guard catching only
+/// `Exception` would not save the controller. The path is exercised with the
+/// timing removed, the same way `_FailingWriteRepository` in
+/// `flashcard_controller_test.dart` does: the write fails, and the controller
+/// must still complete normally.
+class _FailingWriteRepository extends VocabRepository {
+  _FailingWriteRepository(Database database) : super(database: database);
+
+  int recordAnswerCalls = 0;
+  int finishSessionCalls = 0;
+
+  @override
+  Future<void> recordAnswer({
+    required String packKey,
+    required String entryId,
+    required bool wasCorrect,
+  }) async {
+    recordAnswerCalls++;
+    throw StateError('This database has already been closed.');
+  }
+
+  @override
+  Future<int> finishSession({
+    required String packKey,
+    required DateTime startedAt,
+    required int totalQuestions,
+    required int correctCount,
+  }) async {
+    finishSessionCalls++;
+    throw StateError('This database has already been closed.');
+  }
+}
 
 /// The instant every timestamp in this file is pinned to, so a session's
 /// `startedAt` can be asserted rather than merely counted.
@@ -208,7 +246,10 @@ void main() {
   });
 
   test('an empty pack finishes immediately instead of throwing', () async {
-    await harness.repository.importPack(PackCodec.encodePack(
+    // `importPack` refuses an empty pack now, so the row is written straight
+    // through the DAO: an existing database can still hold an empty pack from
+    // an older build, and the controller has to survive it.
+    await PackDao(harness.database).insertPack(
       const VocabPack(
         schemaVersion: 1,
         packId: 'empty',
@@ -217,7 +258,9 @@ void main() {
         targetLanguage: 'ar',
         entries: <VocabEntry>[],
       ),
-    ));
+      isBundled: false,
+      importedAt: DateTime.utc(2026, 10, 14, 12),
+    );
     final controller = QuizController(
       repository: harness.repository,
       packKey: 'empty',
@@ -375,6 +418,67 @@ void main() {
     expect(stats.totalCorrect, 1);
   });
 
+  test('an answer survives a progress write that throws', () async {
+    final repository = _FailingWriteRepository(harness.database);
+    final controller = QuizController(
+      repository: repository,
+      packKey: 'p',
+      questionCount: 2,
+      random: Random(9),
+      clock: () => _pinnedNow,
+    );
+    await controller.start();
+
+    await expectLater(
+      controller.answer(controller.question!.correctIndex),
+      completes,
+    );
+
+    // The tap was already scored and drawn; the failed row costs nothing visible
+    // and must not surface as an uncaught async error.
+    expect(controller.answeredCount, 1);
+    expect(controller.correctCount, 1);
+    expect(controller.canAdvance, isTrue);
+    expect(repository.recordAnswerCalls, 1);
+
+    // And the rest of the session still works.
+    await controller.next();
+    expect(controller.question, isNotNull);
+    await expectLater(
+      controller.answer(_firstWrongIndex(controller)),
+      completes,
+    );
+    expect(controller.answeredCount, 2);
+    expect(controller.correctCount, 1);
+    expect(repository.recordAnswerCalls, 2);
+  });
+
+  test('finishing a session survives a summary write that throws', () async {
+    final repository = _FailingWriteRepository(harness.database);
+    final controller = QuizController(
+      repository: repository,
+      packKey: 'p',
+      questionCount: 1,
+      random: Random(9),
+      clock: () => _pinnedNow,
+    );
+    await controller.start();
+    await controller.answer(controller.question!.correctIndex);
+
+    await expectLater(controller.next(), completes);
+
+    expect(controller.isFinished, isTrue);
+    expect(controller.question, isNull);
+    expect(controller.answeredCount, 1);
+    expect(controller.correctCount, 1);
+    expect(repository.finishSessionCalls, 1);
+
+    // The session is marked saved before the write, so a repeated `next()` does
+    // not hammer the same closed handle again.
+    await expectLater(controller.next(), completes);
+    expect(repository.finishSessionCalls, 1);
+  });
+
   test('answerCorrectness is null until an answer is chosen', () async {
     final controller = build(count: 2);
     await controller.start();
@@ -523,6 +627,68 @@ void main() {
         reason: 'the seed range never drew both nesting orders, so one direction '
             'of a substring grader is untested');
   });
+
+  group('a failed start', () {
+    test('is recorded as startError instead of escaping', () async {
+      final repository = _FlakyReadRepository(harness.database);
+      final controller = QuizController(
+        repository: repository,
+        packKey: 'p',
+        questionCount: 2,
+        random: Random(4),
+      );
+      addTearDown(controller.dispose);
+      var notifications = 0;
+      controller.addListener(() => notifications++);
+
+      await controller.start();
+
+      expect(controller.startError, isA<StateError>());
+      expect(controller.question, isNull);
+      expect(controller.isFinished, isFalse,
+          reason: 'a failed read is not a finished session');
+      expect(controller.answeredCount, 0);
+      expect(notifications, greaterThan(0));
+    });
+
+    test('a retry clears the error first, then loads a question', () async {
+      final repository = _FlakyReadRepository(harness.database);
+      final controller = QuizController(
+        repository: repository,
+        packKey: 'p',
+        questionCount: 2,
+        random: Random(4),
+      );
+      addTearDown(controller.dispose);
+      await controller.start();
+      expect(controller.startError, isNotNull);
+
+      final seen = <Object?>[];
+      controller.addListener(() => seen.add(controller.startError));
+      repository.failReads = false;
+      await controller.start();
+
+      expect(seen, isNotEmpty);
+      expect(seen.first, isNull,
+          reason: 'the retry must leave the error screen before reading');
+      expect(controller.startError, isNull);
+      expect(controller.question, isNotNull);
+      expect(controller.isFinished, isFalse);
+    });
+  });
+}
+
+/// A repository whose pack read fails until the test flips [failReads].
+class _FlakyReadRepository extends VocabRepository {
+  _FlakyReadRepository(Database database) : super(database: database);
+
+  bool failReads = true;
+
+  @override
+  Future<List<VocabEntry>> entries(String packKey) async {
+    if (failReads) throw StateError('This database has already been closed.');
+    return super.entries(packKey);
+  }
 }
 
 /// The index of an option that is not the answer.

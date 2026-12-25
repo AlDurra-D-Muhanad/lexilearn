@@ -69,6 +69,16 @@ class DictionarySearchController extends ChangeNotifier {
   Object? _error;
   bool _disposed = false;
 
+  /// Which search request is the current one.
+  ///
+  /// **Overlapping dictionary searches finish out of order** — a slow English
+  /// lookup can land after a newer query has already answered — so each
+  /// request carries a generation and a stale one is discarded rather than
+  /// overwriting the newer state. [clear] and the empty-query branch bump it
+  /// too, which is what stops an in-flight read from repopulating a field the
+  /// user has emptied.
+  int _generation = 0;
+
   /// What the user typed, verbatim.
   String get query => _query;
 
@@ -88,34 +98,43 @@ class DictionarySearchController extends ChangeNotifier {
   Future<void> search(String rawQuery) async {
     _query = rawQuery;
     final trimmed = rawQuery.trim();
+    final generation = ++_generation;
     if (trimmed.isEmpty) {
       _items = const <DictionarySearchItem>[];
       _error = null;
+      _isSearching = false;
       _notifyIfAlive();
       return;
     }
     _isSearching = true;
     _error = null;
     _notifyIfAlive();
+
+    List<DictionarySearchItem> items = const <DictionarySearchItem>[];
+    Object? error;
     try {
-      _items = _writesArabic(trimmed)
+      items = _writesArabic(trimmed)
           ? await _searchArabic(trimmed)
           : await _searchEnglish(trimmed);
-    } on Object catch (error) {
-      _items = const <DictionarySearchItem>[];
-      _error = error;
-    } finally {
-      _isSearching = false;
-      _notifyIfAlive();
+    } on Object catch (caught) {
+      error = caught;
     }
+
+    if (generation != _generation) return;
+    _items = items;
+    _error = error;
+    _isSearching = false;
+    _notifyIfAlive();
   }
 
   /// Empties the query and the results. Does not re-run the search: clearing
   /// the field is the screen's cue to go back to its own empty state.
   void clear() {
+    _generation++;
     _query = '';
     _items = const <DictionarySearchItem>[];
     _error = null;
+    _isSearching = false;
     _notifyIfAlive();
   }
 

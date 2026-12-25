@@ -111,6 +111,10 @@ String normaliseCustomTerm(String term) =>
 /// both to `check-up`. An Arabic term has no Latin slug, so the id is
 /// `mine:word-<digest>` — ugly, and never shown to the user, who reads
 /// [VocabEntry.term].
+///
+/// **A 24-bit digest can collide**, so this function alone does not promise
+/// uniqueness across all terms; `VocabRepository.addCustomWord` suffixes the
+/// newly stored id when an earlier word already owns it.
 String customEntryId(String term) {
   final normalised = normaliseCustomTerm(term);
   final slug = normalised

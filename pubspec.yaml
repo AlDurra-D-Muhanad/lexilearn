@@ -23,7 +23,7 @@ publish_to: 'none' # Remove this line if you wish to publish to pub.dev
 # `tool/build.dart` fills in from *this* line, so the screen cannot drift
 # from the manifest. `test/design/app_version_test.dart` fails if the two
 # disagree.
-version: 2.0.2+2
+version: 2.1.0+3
 
 environment:
   sdk: ^3.12.2
@@ -46,6 +46,11 @@ dependencies:
   # permission** - see lib/ui/link/external_link.dart for the manifest it
   # contributes and docs/engineering-standards.md section 12.
   flutter:
+    sdk: flutter
+
+  # Material's own Arabic localizations: the back button tooltip, date
+  # formatting and the other Material strings the framework supplies.
+  flutter_localizations:
     sdk: flutter
 
   # The following adds the Cupertino Icons font to your application.

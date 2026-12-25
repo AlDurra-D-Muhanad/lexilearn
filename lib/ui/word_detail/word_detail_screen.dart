@@ -395,6 +395,15 @@ class _WordDetailRouteState extends State<WordDetailRoute> {
   /// turn later, which is the same shape as every other screen's start-up read.
   bool _isFavorite = false;
 
+  /// The latest toggle's generation. [_read] captures it before its await and
+  /// discards its answer if a toggle happened meanwhile; a failed write only
+  /// rolls back while it still belongs to the latest toggle.
+  int _writeGeneration = 0;
+
+  /// The tail of the serialised write chain, so two quick taps reach the
+  /// database in tap order rather than racing.
+  Future<void> _writes = Future<void>.value();
+
   @override
   void initState() {
     super.initState();
@@ -402,35 +411,50 @@ class _WordDetailRouteState extends State<WordDetailRoute> {
   }
 
   Future<void> _read() async {
-    final saved = await context
-        .read<VocabRepository>()
-        .isFavorite(packKey: widget.packKey, entryId: widget.entry.id);
-    // A back that beat the read must not leave a setState on a dead State.
-    if (!mounted) return;
+    final generation = _writeGeneration;
+    final bool saved;
+    try {
+      saved = await context
+          .read<VocabRepository>()
+          .isFavorite(packKey: widget.packKey, entryId: widget.entry.id);
+    } on Object {
+      // **A read that fails leaves the heart as it started.** It began empty,
+      // and a closed or unreadable database has no answer to replace it with;
+      // letting the error escape would only surface as an unhandled async
+      // exception after the route was built. `on Object`, not `on Exception`:
+      // a closed database throws a `StateError`.
+      return;
+    }
+    // A back that beat the read must not leave a setState on a dead State, and
+    // a read that began before the user's toggle must not overwrite it with the
+    // value fetched before the tap.
+    if (!mounted || generation != _writeGeneration) return;
     setState(() => _isFavorite = saved);
   }
 
   void _toggle() {
     final next = !_isFavorite;
+    final generation = ++_writeGeneration;
     setState(() => _isFavorite = next);
-    unawaited(_write(next));
-  }
-
-  Future<void> _write(bool value) async {
-    try {
-      await context.read<VocabRepository>().setFavorite(
-            packKey: widget.packKey,
-            entryId: widget.entry.id,
-            isFavorite: value,
-          );
-    } catch (_) {
-      // Put the heart back rather than leaving a claim the database refuses to
-      // keep. There is no message: the screen has one line of chrome and an
-      // artwork that specifies none, and a stale heart is a smaller lie than an
-      // invented error state.
-      if (!mounted) return;
-      setState(() => _isFavorite = !value);
-    }
+    final repository = context.read<VocabRepository>();
+    _writes = _writes.then((_) async {
+      try {
+        await repository.setFavorite(
+          packKey: widget.packKey,
+          entryId: widget.entry.id,
+          isFavorite: next,
+        );
+      } catch (_) {
+        // Put the heart back rather than leaving a claim the database refuses to
+        // keep. There is no message: the screen has one line of chrome and an
+        // artwork that specifies none, and a stale heart is a smaller lie than
+        // an invented error state. Only the latest toggle may roll back; an
+        // older failure must not undo a newer tap.
+        if (!mounted || generation != _writeGeneration) return;
+        setState(() => _isFavorite = !next);
+      }
+    });
+    unawaited(_writes);
   }
 
   @override

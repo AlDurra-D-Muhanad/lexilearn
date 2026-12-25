@@ -1,9 +1,16 @@
+import 'dart:convert';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:lexilearn/domain/backup_codec.dart';
 import 'package:lexilearn/domain/backup_document.dart';
+import 'package:lexilearn/domain/custom_dictionary.dart';
+import 'package:lexilearn/domain/dictionary_pack.dart';
+import 'package:lexilearn/domain/my_favourites_pack.dart';
 import 'package:lexilearn/domain/pack_codec.dart';
+import 'package:lexilearn/domain/quiz_session_result.dart';
 import 'package:lexilearn/domain/vocab_entry.dart';
 import 'package:lexilearn/domain/vocab_pack.dart';
+import 'package:lexilearn/domain/word_progress.dart';
 
 import '../helpers/test_env.dart';
 
@@ -153,9 +160,9 @@ void main() {
     const rejected = <String, String>{
       'not JSON at all': '{ not json',
       'unsupported schemaVersion':
-          '{"schemaVersion":99,"packId":"ghost","title":"t","entries":[]}',
+          '{"schemaVersion":99,"packId":"ghost","title":"t","entries":[{"id":"g1","term":"A","translations":["x"]}]}',
       'a backup document':
-          '{"kind":"backup","schemaVersion":1,"packId":"ghost","title":"t","entries":[]}',
+          '{"kind":"backup","schemaVersion":1,"packId":"ghost","title":"t","entries":[{"id":"g1","term":"A","translations":["x"]}]}',
       'a missing entries list': '{"schemaVersion":1,"packId":"ghost","title":"t"}',
       'two entries sharing an id':
           '{"schemaVersion":1,"packId":"ghost","title":"t","entries":['
@@ -185,6 +192,147 @@ void main() {
       expect(await _snapshot(harness), before,
           reason: 'a failed import of "${document.key}" changed the database');
     }
+  });
+
+  test('built-in pack ids cannot be claimed by an imported pack file',
+      () async {
+    // The dictionary and starter set are installed by the app itself. A pack
+    // file claiming either key would stand in front of the real pack, replace
+    // its row, or make the pack list show a fake bundled dataset.
+    for (final reserved in <String>[
+      'dictionary_en_ar',
+      'english_ar_v1',
+      'my_dictionary',
+      'my_favourites',
+    ]) {
+      final json = PackCodec.encodePack(VocabPack(
+        schemaVersion: 1,
+        packId: reserved,
+        title: 'Impostor',
+        sourceLanguage: 'en',
+        targetLanguage: 'ar',
+        entries: const <VocabEntry>[
+          VocabEntry(id: 'x-1', term: 'x', translations: <String>['س']),
+        ],
+      ));
+      await expectLater(
+        harness.repository.importPack(json),
+        throwsA(isA<PackDecodeException>().having(
+            (e) => e.message, 'message', contains(reserved))),
+        reason: '"$reserved" is reserved against pack files',
+      );
+    }
+    expect((await harness.repository.packs()).map((p) => p.packKey),
+        <String>['en_ar']);
+  });
+
+  test('a backup claiming the dictionary pack id is refused untouched',
+      () async {
+    final before = await _snapshot(harness);
+    final json = BackupCodec.encode(BackupDocument(
+      exportedAt: DateTime.utc(2026, 10, 14),
+      packs: const <VocabPack>[
+        VocabPack(
+          schemaVersion: 1,
+          packId: 'dictionary_en_ar',
+          title: 'Not the dictionary',
+          sourceLanguage: 'en',
+          targetLanguage: 'ar',
+          entries: <VocabEntry>[
+            VocabEntry(id: 'x-1', term: 'x', translations: <String>['س']),
+          ],
+        ),
+      ],
+      progress: const <WordProgress>[],
+      favorites: const <BackupFavorite>[],
+      sessions: const <QuizSessionResult>[],
+    ));
+
+    await expectLater(
+      harness.repository.importBackupJson(json),
+      throwsA(isA<PackDecodeException>().having(
+          (e) => e.message, 'message', contains('dictionary_en_ar'))),
+    );
+    expect(await _snapshot(harness), before);
+  });
+
+  test('a backup with a malformed progress row is refused untouched',
+      () async {
+    // Decode validates progress pack keys before the transaction opens, so a
+    // file naming a pack it does not carry never reaches the database. The
+    // backup's own pack would otherwise replace the fixture's `en_ar` row.
+    await harness.repository.recordAnswer(
+        packKey: 'en_ar', entryId: 'fever-1', wasCorrect: true);
+    final before = await _snapshot(harness);
+    final progressBefore = await _progressRows(harness);
+    expect(progressBefore, hasLength(1));
+
+    final json = '{"kind":"backup","schemaVersion":'
+        '${BackupDocument.currentSchemaVersion},'
+        '"exportedAt":"2026-10-14T12:00:00.000Z",'
+        '"packs":[{"schemaVersion":1,"packId":"en_ar",'
+        '"title":"English to Arabic","sourceLanguage":"en",'
+        '"targetLanguage":"ar","entries":[{"id":"fever-1","term":"fever",'
+        '"translations":["\u062d\u0645\u0649"]}]}],'
+        '"progress":[{"entryId":"fever-1","packKey":"ghost"}],'
+        '"sessions":[],"favorites":[]}';
+
+    await expectLater(
+      harness.repository.importBackupJson(json),
+      throwsA(isA<PackDecodeException>().having(
+          (e) => e.message, 'message', contains('ghost'))),
+    );
+    expect(await _snapshot(harness), before,
+        reason: 'the rejected backup did not replace any pack');
+    expect(await _progressRows(harness), progressBefore,
+        reason: 'the rejected backup did not replace progress');
+  });
+
+  test('restore remembers which packs shipped with the app', () async {
+    final pinned = DateTime.utc(2031, 3, 4, 5, 6, 7);
+    final source = await TestHarness.create(now: pinned);
+    addTearDown(source.dispose);
+    await source.repository.seedBundledPack(PackCodec.encodePack(
+      const VocabPack(
+        schemaVersion: 1,
+        packId: 'english_ar_v1',
+        title: 'English to Arabic',
+        sourceLanguage: 'en',
+        targetLanguage: 'ar',
+        entries: <VocabEntry>[
+          VocabEntry(id: 'x-1', term: 'fever', translations: <String>['حمى']),
+        ],
+      ),
+    ));
+    await source.repository.importPack(PackCodec.encodePack(
+      const VocabPack(
+        schemaVersion: 1,
+        packId: 'imported',
+        title: 'Imported',
+        sourceLanguage: 'en',
+        targetLanguage: 'ar',
+        entries: <VocabEntry>[
+          VocabEntry(id: 'y-1', term: 'lantern', translations: <String>['فانوس']),
+        ],
+      ),
+    ));
+    await source.repository.addCustomWord(
+        term: 'serendipity', meaning: 'حظ');
+    final json = await source.repository.exportBackupJson();
+
+    final target = await TestHarness.create(now: pinned);
+    addTearDown(target.dispose);
+    await target.repository.importBackupJson(json);
+
+    final summaries = {
+      for (final summary in await target.repository.packs())
+        summary.packKey: summary,
+    };
+    expect(summaries['english_ar_v1']!.isBundled, isTrue,
+        reason: 'the starter set still ships with the app after a restore');
+    expect(summaries['imported']!.isBundled, isFalse);
+    expect(summaries['my_dictionary']!.isBundled, isFalse,
+        reason: 'the user\'s own words are never marked bundled');
   });
 
   test('exportPackJson round-trips through importPack', () async {
@@ -353,7 +501,7 @@ void main() {
     final before = await _snapshot(harness);
     await expectLater(
         harness.repository.seedBundledPack('{"schemaVersion":99,"packId":"g",'
-            '"title":"t","entries":[]}'),
+            '"title":"t","entries":[{"id":"g1","term":"A","translations":["x"]}]}'),
         throwsA(isA<PackDecodeException>()));
     expect(await _snapshot(harness), before);
   });
@@ -819,9 +967,11 @@ void main() {
     // **This is the guard for `docs/engineering-standards.md` §3, and it exists
     // because the failure it catches is a hang, not an error.**
     //
-    // `importBackupJson` makes eight DAO calls inside one `transaction()`. A call
-    // made **without** that transaction's handle does not fail and does not
-    // return: it waits. Read out of `sqflite_common-2.5.14`, not assumed:
+    // Reread `importBackupJson`, not this comment
+    // (`docs/engineering-standards.md` §1). `importBackupJson` makes twelve DAO
+    // calls inside one `transaction()`, and the fixture below reaches every one
+    // of them. A call made **without** that transaction's handle does not fail
+    // and does not return: it waits. Read out of `sqflite_common-2.5.14`:
     //
     // * `database_mixin.dart:894-902` — `transaction()` wraps its whole body in
     //   `txnWriteSynchronized`, which takes `_rawLock`, a **Dart-side
@@ -852,17 +1002,18 @@ void main() {
     // ten-minute test timeout and CI would report a suite that simply stopped,
     // with nothing pointing at the cause. Bounding the future with `.timeout`
     // converts the hang into a red test naming the restore. Measured by dropping
-    // one argument at a time: every one of the seven fails at exactly 5.0 s with
+    // one argument at a time: each dropped argument fails at exactly 5.0 s with
     // `TimeoutException after 0:00:05.000000: Future not completed`, and sqflite
     // prints its own `Warning database has been locked` twice behind it.
     //
-    // **What the fixture is actually for, measured rather than asserted.** Four
-    // of the eight are only *reached* at all if the file carries what they
+    // **What the fixture is actually for, measured rather than asserted.** Six
+    // of the twelve are only *reached* at all if the fixture carries what they
     // iterate, and reaching them is the whole point — an unreached call is
     // silently uncovered, not red. Dropping each argument against a fixture with
-    // **zero** progress rows, **zero** sessions and **zero** favourites gives:
+    // **zero** progress rows, **zero** sessions, **zero** favourites, **no**
+    // dictionary row and **no stored theme** gives:
     //
-    // | site | reached by | caught with an empty fixture? |
+    // | site | reached by | caught with that fixture? |
     // |---|---|---|
     // | 1 `listPacks` | the device having ≥1 pack | yes |
     // | 2 `progress.reset` | the device having ≥1 pack | yes |
@@ -872,22 +1023,33 @@ void main() {
     // | 6 `favorites.replace` | the file having ≥1 **favourite** | **no — missed** |
     // | 7 `progress.replace` | the file having ≥1 **progress row** | **no — missed** |
     // | 8 `sessions.insert` | the file having ≥1 **session** | **no — missed** |
+    // | 9 `progress.reset(my_favourites)` | always | yes |
+    // | 10 `sessions.deleteForPack(my_favourites)` | always | yes |
+    // | 11 `favorites.clear(dictionary)` | the device carrying the dictionary row | **no — missed** |
+    // | 12 `settings.write` (theme) | the file carrying a `settings` entry | **no — missed** |
     //
-    // So the progress row, the session **and the saved word** are load-bearing,
-    // and the second pack is not: one pack is enough for sites 1–5. Two are seeded
-    // anyway so each of the three loops runs its body more than once. The other
-    // three are what must not be removed without noticing — with any of them gone
-    // the guard still passes, at 5/8.
+    // So the progress row, the session, **the saved word**, **the dictionary
+    // row** and **the stored theme** are load-bearing, and the second pack is
+    // not: one pack is enough for sites 1–5. Two are seeded anyway so each of
+    // the three loops runs its body more than once. Removing any of the
+    // load-bearing fixture pieces makes the guard pass without proving its site —
+    // the dictionary row in particular is what reaches the explicit clear that
+    // keeps a restore from leaving stale dictionary favourites behind, and the
+    // theme is what reaches the settings write site instead of only its delete
+    // sibling.
     //
     // The bound is 5 s against an in-memory sqflite round trip measured in
     // milliseconds, so it is slack rather than a tuning target: far below any
     // plausible suite timeout, far above a healthy restore.
     final two = await twoPackHarness();
+    // The dictionary's row makes the restore's kept-dictionary branch run,
+    // which is the only path that reaches `_favorites.clear`.
+    await two.repository.ensureDictionaryPack();
     await two.repository.recordAnswer(
         packKey: 'en_ar', entryId: 'fever-1', wasCorrect: true);
     await two.repository.recordAnswer(
         packKey: 'en_tr', entryId: 'fever-1', wasCorrect: true);
-    // A finished session as well, because `_sessions.insert` is the seventh
+    // A finished session as well, because `_sessions.insert` is the eighth
     // call and it is only *reached* if the file carries one: with no sessions in
     // the backup the loop body never runs, and dropping its `executor: txn` left
     // this test **green**. Measured, not assumed — see the table above.
@@ -898,11 +1060,16 @@ void main() {
       correctCount: 3,
     );
     // A saved word as well, because `_favorites.replace` is the **sixth** call
-    // and it is only *reached* if the file carries one. Task 14's fix round added
-    // it, and a guard that went from 7/7 to 7/8 without this line would have
-    // reported itself complete while proving nothing about the eighth.
+    // and it is only *reached* if the file carries one. A guard that skipped
+    // that fixture piece would report itself complete while proving nothing
+    // about the site.
     await two.repository.setFavorite(
         packKey: 'en_ar', entryId: 'fever-1', isFavorite: true);
+    // A stored theme as well, because only one of the two `_settings` calls in
+    // the transaction runs: with no theme stored the restore takes the delete
+    // branch, so the write branch (site 12's other half) would never be reached.
+    await two.repository
+        .setSetting(themeModeSettingKey, themeModeSettingValues.last);
     final json = await two.repository.exportBackupJson();
 
     await expectLater(
@@ -916,5 +1083,199 @@ void main() {
         containsAll(<String>['en_ar', 'en_tr']));
     expect((await two.repository.stats('en_ar')).totalAttempts, 1);
     expect((await two.repository.stats('en_ar')).recentSessions, hasLength(1));
+  });
+
+  group('reserved pack keys and backup settings', () {
+    test('a backup with duplicate pack ids is refused before the device is '
+        'touched', () async {
+      final target = await twoPackHarness();
+      await target.repository.setFavorite(
+          packKey: 'en_ar', entryId: 'fever-1', isFavorite: true);
+      final before = await _snapshot(target);
+      final backup = BackupCodec.encode(BackupDocument(
+        exportedAt: DateTime.utc(2026, 10, 14, 12),
+        packs: <VocabPack>[
+          secondPack,
+          VocabPack(
+            schemaVersion: 1,
+            packId: secondPack.packId,
+            title: 'Duplicate row',
+            sourceLanguage: 'en',
+            targetLanguage: 'ar',
+            entries: const <VocabEntry>[
+              VocabEntry(id: 'dup-1', term: 'dup', translations: <String>['مكرر']),
+            ],
+          ),
+        ],
+        progress: const <WordProgress>[],
+        sessions: const <QuizSessionResult>[],
+      ));
+
+      await expectLater(
+        target.repository.importBackupJson(backup),
+        throwsA(isA<PackDecodeException>()
+            .having((e) => e.message, 'message', contains('more than one pack'))
+            .having((e) => e.message, 'message', contains(secondPack.packId))),
+      );
+      expect(await _snapshot(target), before,
+          reason: 'a refused backup must not reach the database at all');
+      expect(
+          await target.repository.isFavorite(
+              packKey: 'en_ar', entryId: 'fever-1'),
+          isTrue);
+    });
+
+    test('a backup claiming my_favourites is refused before the device is '
+        'touched', () async {
+      final target = await twoPackHarness();
+      await target.repository.setFavorite(
+          packKey: 'en_ar', entryId: 'fever-1', isFavorite: true);
+      final before = await _snapshot(target);
+      final backup = BackupCodec.encode(BackupDocument(
+        exportedAt: DateTime.utc(2026, 10, 14, 12),
+        packs: const <VocabPack>[
+          VocabPack(
+            schemaVersion: 1,
+            packId: myFavouritesPackKey,
+            title: 'Impostor',
+            sourceLanguage: 'en',
+            targetLanguage: 'ar',
+            entries: <VocabEntry>[
+              VocabEntry(id: 'imp-1', term: 'impostor', translations: <String>['دخيل']),
+            ],
+          ),
+        ],
+        progress: const <WordProgress>[],
+        sessions: const <QuizSessionResult>[],
+      ));
+
+      await expectLater(
+        target.repository.importBackupJson(backup),
+        throwsA(isA<PackDecodeException>()
+            .having((e) => e.message, 'message', contains(myFavouritesPackKey))
+            .having((e) => e.message, 'message', contains('reserved'))),
+      );
+      expect(await _snapshot(target), before);
+      expect(
+          await target.repository.isFavorite(
+              packKey: 'en_ar', entryId: 'fever-1'),
+          isTrue);
+    });
+
+    test('a backup carrying my_dictionary restores the user\'s own words',
+        () async {
+      final source = await twoPackHarness();
+      await source.repository
+          .addCustomWord(term: 'serendipity', meaning: 'حظ سعيد');
+      final json = await source.repository.exportBackupJson();
+
+      final fresh = await TestHarness.create();
+      addTearDown(fresh.dispose);
+      expect(await fresh.repository.importBackupJson(json), 3);
+
+      final custom = await fresh.repository.entries(customDictionaryPackKey);
+      expect(custom.single.term, 'serendipity');
+      expect(custom.single.translations, <String>['حظ سعيد']);
+      final summary = (await fresh.repository.packs())
+          .firstWhere((p) => p.packKey == customDictionaryPackKey);
+      expect(summary.isBundled, isFalse,
+          reason: 'the user\'s own dictionary is not shipped data');
+      expect(summary.entryCount, 1);
+    });
+
+    test('a backup carries the stored theme and restores it', () async {
+      final source = await twoPackHarness();
+      await source.repository.setSetting(themeModeSettingKey, 'dark');
+      final json = await source.repository.exportBackupJson();
+
+      final target = await twoPackHarness();
+      await target.repository.setSetting(themeModeSettingKey, 'light');
+      await target.repository.importBackupJson(json);
+
+      expect(await target.repository.setting(themeModeSettingKey), 'dark');
+    });
+
+    test('a backup with no theme clears the target\'s stored theme', () async {
+      final source = await twoPackHarness();
+      final json = await source.repository.exportBackupJson();
+      expect(await source.repository.setting(themeModeSettingKey), isNull);
+
+      final target = await twoPackHarness();
+      await target.repository.setSetting(themeModeSettingKey, 'dark');
+      await target.repository.importBackupJson(json);
+
+      expect(await target.repository.setting(themeModeSettingKey), isNull,
+          reason: 'restoring a file with no choice returns to system');
+    });
+
+    test('an unknown stored theme is omitted from the export', () async {
+      final source = await twoPackHarness();
+      await source.repository.setSetting(themeModeSettingKey, 'neon');
+      final json = await source.repository.exportBackupJson();
+      final document = jsonDecode(json) as Map<String, dynamic>;
+      expect(document['settings'], <String, dynamic>{});
+
+      // And the file the app wrote is one the app itself can read back.
+      final fresh = await TestHarness.create();
+      addTearDown(fresh.dispose);
+      expect(await fresh.repository.importBackupJson(json), 2);
+    });
+
+    test('exportPackJson refuses built-in, derived and user-owned packs',
+        () async {
+      await harness.repository
+          .addCustomWord(term: 'serendipity', meaning: 'حظ سعيد');
+
+      await expectLater(
+        harness.repository.exportPackJson(dictionaryPackKey),
+        throwsA(isA<PackDecodeException>().having((e) => e.message, 'message',
+            allOf(contains('dictionary'), contains('reference data')))),
+      );
+      await expectLater(
+        harness.repository.exportPackJson(myFavouritesPackKey),
+        throwsA(isA<PackDecodeException>().having((e) => e.message, 'message',
+            allOf(contains('My favourites'), contains('not exported')))),
+      );
+      await expectLater(
+        harness.repository.exportPackJson(customDictionaryPackKey),
+        throwsA(isA<PackDecodeException>()
+            .having((e) => e.message, 'message', contains(customDictionaryPackKey))
+            .having((e) => e.message, 'message', contains('reserved'))),
+      );
+
+      // The refusals are scoped to the reserved keys: an ordinary stored pack
+      // still exports after them.
+      expect(await harness.repository.exportPackJson('en_ar'),
+          contains('fever-1'));
+    });
+
+    test('deletePack refuses built-in, starter, own-dictionary and derived '
+        'packs', () async {
+      await harness.repository.ensureDictionaryPack();
+      await harness.repository
+          .addCustomWord(term: 'serendipity', meaning: 'حظ سعيد');
+      final before = await _snapshot(harness);
+
+      for (final key in <String>[
+        dictionaryPackKey,
+        starterPackKey,
+        customDictionaryPackKey,
+        myFavouritesPackKey,
+      ]) {
+        await expectLater(
+          harness.repository.deletePack(key),
+          throwsA(isA<PackDecodeException>()),
+          reason: '"$key" must not be deletable through the repository',
+        );
+      }
+
+      expect(await _snapshot(harness), before,
+          reason: 'none of the refusals may reach the database');
+      expect(
+        (await harness.repository.entries(customDictionaryPackKey))
+            .map((e) => e.term),
+        <String>['serendipity'],
+      );
+    });
   });
 }

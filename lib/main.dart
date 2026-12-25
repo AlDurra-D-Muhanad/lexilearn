@@ -1,12 +1,10 @@
-import 'dart:io';
-
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart' show rootBundle;
 import 'package:lexilearn/app.dart';
 import 'package:lexilearn/data/database.dart';
 import 'package:lexilearn/data/vocab_repository.dart';
 import 'package:lexilearn/design/design_tokens.dart';
-import 'package:lexilearn/domain/pack_codec.dart';
+import 'package:lexilearn/startup.dart';
 import 'package:lexilearn/ui/dictionary/dictionary_controller.dart';
 import 'package:lexilearn/ui/theme/app_surface.dart';
 import 'package:lexilearn/ui/theme/app_theme.dart';
@@ -23,45 +21,47 @@ import 'package:sqflite/sqflite.dart' show databaseFactory;
 /// copy — lives here and nowhere else.
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  await runAppStartup(start: _startApp, onFatal: _fatal);
+}
 
+/// Opens the app's database, seeds the bundled pack, and builds the dictionary
+/// controller before showing the app.
+///
+/// Every failure is mapped by [runAppStartup] to the fatal screen; this function
+/// itself only wires the real dependencies together.
+Future<void> _startApp() async {
   const bundledPackAsset = 'assets/packs/english_ar_v1.json';
-  try {
-    final documents = await getApplicationDocumentsDirectory();
-    final database = await openAppDatabase(
-      factory: databaseFactory,
-      path: p.join(documents.path, 'lexilearn.db'),
-    );
-    final repository = VocabRepository(database: database);
-    // Safe on every start: seeding decodes first and returns false when the
-    // pack is already installed, so a corrupt asset cannot overwrite anything
-    // and a good one cannot duplicate anything.
-    await repository.seedBundledPack(await rootBundle.loadString(bundledPackAsset));
-    // **The dictionary's own row in `packs`.** It carries no entries — the
-    // dictionary's 31,600 words live in a read-only file of their own and must
-    // never reach a backup — but the row has to exist, because
-    // `favorites.pack_key` is a foreign key onto `packs(pack_key)` and a
-    // favourite for a dictionary word would otherwise be rejected.
-    await repository.ensureDictionaryPack();
+  final documents = await getApplicationDocumentsDirectory();
+  final database = await openAppDatabase(
+    factory: databaseFactory,
+    path: p.join(documents.path, 'lexilearn.db'),
+  );
+  final repository = VocabRepository(database: database);
+  // Safe on every start: seeding decodes first and returns false when the
+  // pack is already installed, so a corrupt asset cannot overwrite anything
+  // and a good one cannot duplicate anything.
+  await repository.seedBundledPack(await rootBundle.loadString(bundledPackAsset));
+  // **The dictionary's own row in `packs`.** It carries no entries — the
+  // dictionary's 31,600 words live in a read-only file of their own and must
+  // never reach a backup — but the row has to exist, because
+  // `favorites.pack_key` is a foreign key onto `packs(pack_key)` and a
+  // favourite for a dictionary word would otherwise be rejected.
+  await repository.ensureDictionaryPack();
 
-    // **The dictionary's controller, built here and started by the app.**
-    //
-    // The copy is 26 MB and it must not be on the start-up path, so nothing
-    // awaits it: `LexiLearnApp` fires `start()` off its own `initState` and
-    // the app opens, navigates and shows the home screen while the copy
-    // runs. The home screen shows the progress.
-    final dictionary = DictionaryController(
-      repository: repository,
-      loadAsset: rootBundle.load,
-      loadMorphology: rootBundle.loadString,
-      targetPath: p.join(documents.path, 'dictionary', 'en_ar.db'),
-      databaseFactory: databaseFactory,
-    );
-    runApp(LexiLearnApp(repository: repository, dictionary: dictionary));
-  } on PackDecodeException catch (error) {
-    _fatal('The bundled vocabulary file is broken: ${error.message}');
-  } on FileSystemException catch (error) {
-    _fatal('Could not open local storage: ${error.message}');
-  }
+  // **The dictionary's controller, built here and started by the app.**
+  //
+  // The copy is 26 MB and it must not be on the start-up path, so nothing
+  // awaits it: `LexiLearnApp` fires `start()` off its own `initState` and
+  // the app opens, navigates and shows the home screen while the copy
+  // runs. The home screen shows the progress.
+  final dictionary = DictionaryController(
+    repository: repository,
+    loadAsset: rootBundle.load,
+    loadMorphology: rootBundle.loadString,
+    targetPath: p.join(documents.path, 'dictionary', 'en_ar.db'),
+    databaseFactory: databaseFactory,
+  );
+  runApp(LexiLearnApp(repository: repository, dictionary: dictionary));
 }
 
 /// The screen shown when the app cannot start.

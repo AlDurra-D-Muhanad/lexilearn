@@ -284,6 +284,14 @@ class DictionaryWordRoute extends StatefulWidget {
 class _DictionaryWordRouteState extends State<DictionaryWordRoute> {
   bool _isFavorite = false;
 
+  /// The latest toggle's generation. See `WordDetailRoute`'s twin for the two
+  /// races this closes: a stale initial read and a stale failed write.
+  int _writeGeneration = 0;
+
+  /// The tail of the serialised write chain, so two quick taps reach the
+  /// database in tap order rather than racing.
+  Future<void> _writes = Future<void>.value();
+
   @override
   void initState() {
     super.initState();
@@ -291,31 +299,44 @@ class _DictionaryWordRouteState extends State<DictionaryWordRoute> {
   }
 
   Future<void> _read() async {
-    final saved = await context.read<VocabRepository>().isFavorite(
-          packKey: widget.packKey,
-          entryId: dictionaryEntryId(widget.entry.norm),
-        );
-    if (!mounted) return;
+    final generation = _writeGeneration;
+    final bool saved;
+    try {
+      saved = await context.read<VocabRepository>().isFavorite(
+            packKey: widget.packKey,
+            entryId: dictionaryEntryId(widget.entry.norm),
+          );
+    } on Object {
+      // **A read that fails leaves the heart as it started.** The screen is
+      // already on screen with an empty heart; if the database is closed or
+      // unreadable there is nothing to tell the user and nothing to invent.
+      // Without this guard the error surfaces as an unhandled async exception
+      // after the route has been built. `on Object`, not `on Exception`: a
+      // closed database throws a `StateError`.
+      return;
+    }
+    if (!mounted || generation != _writeGeneration) return;
     setState(() => _isFavorite = saved);
   }
 
   void _toggle() {
     final next = !_isFavorite;
+    final generation = ++_writeGeneration;
     setState(() => _isFavorite = next);
-    unawaited(_write(next));
-  }
-
-  Future<void> _write(bool value) async {
-    try {
-      await context.read<VocabRepository>().setFavorite(
-            packKey: widget.packKey,
-            entryId: dictionaryEntryId(widget.entry.norm),
-            isFavorite: value,
-          );
-    } catch (_) {
-      if (!mounted) return;
-      setState(() => _isFavorite = !value);
-    }
+    final repository = context.read<VocabRepository>();
+    _writes = _writes.then((_) async {
+      try {
+        await repository.setFavorite(
+          packKey: widget.packKey,
+          entryId: dictionaryEntryId(widget.entry.norm),
+          isFavorite: next,
+        );
+      } catch (_) {
+        if (!mounted || generation != _writeGeneration) return;
+        setState(() => _isFavorite = !next);
+      }
+    });
+    unawaited(_writes);
   }
 
   @override

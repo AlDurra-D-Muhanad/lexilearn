@@ -4,7 +4,6 @@ import 'package:lexilearn/data/pack_dao.dart';
 import 'package:lexilearn/data/vocab_repository.dart';
 import 'package:lexilearn/design/design_tokens.dart';
 import 'package:lexilearn/ui/home_shell.dart';
-import 'package:lexilearn/ui/settings/app_overflow_menu.dart';
 import 'package:provider/provider.dart';
 
 import 'quiz_controller.dart';
@@ -20,6 +19,8 @@ const String _lengthHint = '10';
 const String _notANumber = 'أدخل رقمًا صحيحًا، مثل 10';
 const String _overCap = 'الحد الأقصى 200 سؤال في الجلسة';
 const String _startQuiz = 'ابدأ الاختبار';
+const String _packsLoadFailed = 'تعذّر قراءة قائمة الحزم.';
+const String _retry = 'إعادة المحاولة';
 
 /// **The line that says how long a session over the selected pack may be.**
 ///
@@ -107,11 +108,6 @@ class QuizSetupScreen extends StatelessWidget {
         appBar: AppBar(
           backgroundColor: Theme.of(context).scaffoldBackgroundColor,
           title: const Text(_title),
-          // The app's overflow menu, in the actions slot this bar already has and
-          // was not using. One of four destinations that carry it — see
-          // `AppOverflowMenu` for why the control is on all four and not only on
-          // Home, and for the three pushed screens that deliberately do not.
-          actions: const <Widget>[AppOverflowMenu()],
         ),
         body: SafeArea(
           child: _QuizSetupForm(
@@ -161,15 +157,47 @@ class _QuizSetupFormState extends State<_QuizSetupForm> {
 
   /// The packs, read once. Held rather than rebuilt on every keystroke: the
   /// picker does not change while the user is typing a length.
-  late final Future<List<PackSummary>> _packs =
+  ///
+  /// Not `final`: a failed read is retried by replacing the future, which is
+  /// what gives the error notice its «إعادة المحاولة» action.
+  late Future<List<PackSummary>> _packs;
+
+  @override
+  void initState() {
+    super.initState();
+    _packs = _readPacks();
+  }
+
+  Future<List<PackSummary>> _readPacks() =>
       context.read<VocabRepository>().packs();
+
+  void _retryPacks() {
+    setState(() {
+      _packsList = null;
+      _selected = null;
+      _packs = _readPacks();
+    });
+  }
+
+  /// The last pack list the builder saw, for [didUpdateWidget] to re-resolve the
+  /// selection when the shell hands in a different active key.
+  List<PackSummary>? _packsList;
+
+  /// The pack key the user picked from the dropdown in this screen.
+  ///
+  /// Kept apart from `widget.packKey` so the picker and [_start] honour the
+  /// choice even when the host only records the callback and does not rebuild
+  /// with the new key. An external change to `widget.packKey` clears it in
+  /// [didUpdateWidget].
+  String? _manualPackKey;
 
   /// The pack the session would be drawn from, once the list has answered.
   ///
-  /// **The active pack, and it is the one the picker shows.** The picker's
-  /// `initialValue` is the active key when the list holds it and the list's
-  /// first entry otherwise, so this is the same rule — one pack, named once,
-  /// and the cap below is the cap of the pack the quiz would really use.
+  /// **The selected pack, and it is the one the picker shows.** The user's own
+  /// pick wins; otherwise it is the active key when the list holds it and the
+  /// list's first entry otherwise. The cap below and [_start] both read this
+  /// one value, so the cap, the picker and the quiz cannot disagree about which
+  /// pack is being used.
   ///
   /// **Held rather than read again in [_start].** The list is read once, in
   /// `initState`, and a second read would be a second answer to the same
@@ -181,19 +209,29 @@ class _QuizSetupFormState extends State<_QuizSetupForm> {
 
   /// The pack the session would be drawn from, out of [packs].
   ///
-  /// **The active pack, and it is the one the picker shows.** The picker's
-  /// `initialValue` is the active key when the list holds it and the list's
-  /// first entry otherwise, so this is the same rule — one pack, named once,
-  /// and the cap is the cap of the pack the quiz would really use.
-  ///
-  /// Null while the list has not answered, and null when it has answered with
-  /// nothing, because a list with no packs in it has no pack to cap.
+  /// **The user's selection first, then the active pack, then the first pack.**
+  /// Null while the list is unknown or empty, because a list with no packs in
+  /// it has no pack to cap or start from.
   PackSummary? _selectedOf(List<PackSummary>? packs) {
     if (packs == null || packs.isEmpty) return null;
+    final preferred = _manualPackKey ?? widget.packKey;
     for (final pack in packs) {
-      if (pack.packKey == widget.packKey) return pack;
+      if (pack.packKey == preferred) return pack;
     }
     return packs.first;
+  }
+
+  @override
+  void didUpdateWidget(covariant _QuizSetupForm oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    // The host echoing the user's own pick back as `packKey` keeps that local
+    // choice; a genuinely different key from outside realigns the selection to
+    // it (falling back to the first pack when this list does not hold it).
+    if (oldWidget.packKey != widget.packKey &&
+        widget.packKey != _manualPackKey) {
+      _manualPackKey = null;
+      _selected = _selectedOf(_packsList);
+    }
   }
 
   /// The longest session this pack can carry.
@@ -255,7 +293,13 @@ class _QuizSetupFormState extends State<_QuizSetupForm> {
       return;
     }
     final pack = _selected;
-    final cap = pack == null ? _maxQuestions : _maxFor(pack);
+    // The pack list has not answered (or failed, or is empty), so there is no
+    // resolved pack to cap or draw from. Starting would have to guess the app's
+    // ceiling and fall back to the shell's key, which is exactly the mismatch the
+    // single selection exists to prevent. The button is disabled in that state;
+    // this guard covers the keyboard's submit path as well.
+    if (pack == null) return;
+    final cap = _maxFor(pack);
     if (cap < 1) {
       setState(() => _lengthError = _emptyPack);
       return;
@@ -272,7 +316,12 @@ class _QuizSetupFormState extends State<_QuizSetupForm> {
     });
 
     final repository = context.read<VocabRepository>();
-    final packKey = widget.packKey;
+    // **The pack the screen is showing, not the one the shell handed in when
+    // the destination mounted.** After a pick in the dropdown the host may not
+    // have rebuilt with the new key yet (or at all, for a host that only
+    // records the callback), and starting from the stale key would quiz one
+    // pack while the picker and cap name another.
+    final packKey = pack.packKey;
     Navigator.of(context).push(
       MaterialPageRoute<void>(
         builder: (_) => ChangeNotifierProvider<QuizController>(
@@ -322,7 +371,13 @@ class _QuizSetupFormState extends State<_QuizSetupForm> {
         FutureBuilder<List<PackSummary>>(
           future: _packs,
           builder: (context, snapshot) {
-            final packs = snapshot.data;
+            // `waiting` first: FutureBuilder keeps the previous snapshot's
+            // error while a replacement future is in flight, so checking
+            // `hasError` alone would keep the error notice up during a retry.
+            final waiting = snapshot.connectionState == ConnectionState.waiting;
+            final failed = !waiting && snapshot.hasError;
+            final packs = waiting || failed ? null : snapshot.data;
+            if (packs != null) _packsList = packs;
             // **The pack the session would be drawn from.** The same rule the
             // picker's `initialValue` uses, so the cap the screen quotes is
             // the cap of the pack the picker is showing. It is kept on the
@@ -333,7 +388,29 @@ class _QuizSetupFormState extends State<_QuizSetupForm> {
             return Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: <Widget>[
-                if (packs == null)
+                if (failed)
+                  // A readable failure plus a retry, rather than the reserved
+                  // blank gap that made a failed read indistinguishable from
+                  // one still loading for ever.
+                  Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: <Widget>[
+                      Text(
+                        _packsLoadFailed,
+                        textAlign: TextAlign.center,
+                        style: theme.textTheme.bodyMedium
+                            ?.copyWith(color: theme.colorScheme.error),
+                      ),
+                      Align(
+                        alignment: AlignmentDirectional.centerStart,
+                        child: TextButton(
+                          onPressed: _retryPacks,
+                          child: const Text(_retry),
+                        ),
+                      ),
+                    ],
+                  )
+                else if (packs == null)
                   // A reserved gap rather than a spinner. An indeterminate
                   // `CircularProgressIndicator` schedules frames forever, and
                   // `pumpAndSettle` therefore never settles while one is on
@@ -351,7 +428,7 @@ class _QuizSetupFormState extends State<_QuizSetupForm> {
                     style: theme.textTheme.bodyMedium,
                   )
                 else
-                  _picker(packs),
+                  _picker(packs, selected),
                 const SizedBox(height: AppSpacing.l),
                 Text(_lengthLabel, style: theme.textTheme.titleMedium),
                 const SizedBox(height: AppSpacing.s),
@@ -427,7 +504,10 @@ class _QuizSetupFormState extends State<_QuizSetupForm> {
                 ),
                 const SizedBox(height: AppSpacing.l),
                 FilledButton.icon(
-                  onPressed: _start,
+                  // Held until the pack list has resolved to a real pack: a
+                  // loading or failed list has no honest cap to quote and no
+                  // selected pack to quiz.
+                  onPressed: selected == null ? null : _start,
                   icon: const Icon(Icons.play_arrow_rounded),
                   label: const Text(_startQuiz),
                   style: FilledButton.styleFrom(
@@ -451,7 +531,11 @@ class _QuizSetupFormState extends State<_QuizSetupForm> {
   /// The pack chooser.
   ///
   /// **Its own method, so the builder above reads as the page it is.**
-  Widget _picker(List<PackSummary> packs) {
+  Widget _picker(List<PackSummary> packs, PackSummary? selected) {
+    final selectedKey = selected?.packKey ?? widget.packKey;
+    final value = packs.any((pack) => pack.packKey == selectedKey)
+        ? selectedKey
+        : packs.first.packKey;
     return DropdownButtonFormField<String>(
       // **Defensive, and currently redundant — do not read a green test here as
       // proof that it is load-bearing.** An earlier version of this comment
@@ -474,11 +558,9 @@ class _QuizSetupFormState extends State<_QuizSetupForm> {
       // correct. `test/ui/quiz_screen_test.dart` →
       // *the picker reports the pack the user chooses* proves the
       // *end behaviour*, not this mechanism.
-      key: ValueKey<String>('quiz-pack-${widget.packKey}'),
+      key: ValueKey<String>('quiz-pack-$value'),
       isExpanded: true,
-      initialValue: packs.any((pack) => pack.packKey == widget.packKey)
-          ? widget.packKey
-          : packs.first.packKey,
+      initialValue: value,
       decoration: const InputDecoration(labelText: _choosePack),
       items: <DropdownMenuItem<String>>[
         for (final pack in packs)
@@ -494,7 +576,19 @@ class _QuizSetupFormState extends State<_QuizSetupForm> {
           ),
       ],
       onChanged: (value) {
-        if (value != null && value != widget.packKey) {
+        if (value == null) return;
+        final previousKey = _selected?.packKey ?? widget.packKey;
+        final pack = packs.firstWhere((pack) => pack.packKey == value);
+        setState(() {
+          _manualPackKey = value;
+          _selected = pack;
+        });
+        // Only a real change is reported; re-picking the already selected pack
+        // must not reset the whole app's pack behind the user's back. The
+        // comparison is against the locally selected pack, so it also stays
+        // quiet when the host has not echoed the previous pick into
+        // `widget.packKey` yet.
+        if (value != previousKey && value != widget.packKey) {
           widget.onPackSelected(value);
         }
       },

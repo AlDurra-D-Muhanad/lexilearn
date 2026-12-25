@@ -32,6 +32,17 @@ class SearchController extends ChangeNotifier {
   bool _isSearching = false;
   Object? _error;
 
+  /// Which search request is the current one.
+  ///
+  /// **A read is asynchronous, and the user keeps typing while it runs.** Two
+  /// overlapping searches can finish out of order — the older, slower read
+  /// landing after the newer one — and without a token it would overwrite the
+  /// results for the query that is actually in the field. Every call to
+  /// [search] and [clear] increments this; a read whose token is no longer
+  /// current is discarded instead of publishing its results, error or
+  /// "finished" state.
+  int _generation = 0;
+
   /// `ChangeNotifier` has no public `isDisposed`, and its `notifyListeners`
   /// throws once disposed. The Home screen disposes this controller while a
   /// debounced read may still be in flight, so the flag is tracked here and
@@ -54,27 +65,39 @@ class SearchController extends ChangeNotifier {
   Future<void> search(String rawQuery, {String? packKey}) async {
     _query = rawQuery;
     _packKey = packKey ?? _packKey;
+    final generation = ++_generation;
     _isSearching = true;
     _error = null;
     _notifyIfAlive();
+
+    List<VocabEntry> results = const <VocabEntry>[];
+    Object? error;
     try {
-      _results = await repository.search(packKey: _packKey, query: _query);
-    } on Object catch (error) {
-      _results = const <VocabEntry>[];
-      _error = error;
-    } finally {
-      _isSearching = false;
-      _notifyIfAlive();
+      results = await repository.search(packKey: _packKey, query: _query);
+    } on Object catch (caught) {
+      error = caught;
     }
+
+    // A newer search or a clear superseded this read while it was in flight.
+    // Publishing now would paint the old query's answer over the new state.
+    if (generation != _generation) return;
+    _results = results;
+    _error = error;
+    _isSearching = false;
+    _notifyIfAlive();
   }
 
   /// Empties the query and the results. Does not re-run the search: clearing the
   /// field is the screen's cue to go back to its own empty state, not to query
   /// the database for everything again.
   void clear() {
+    // Invalidates any read still in flight, so it cannot repopulate a field the
+    // user has just emptied.
+    _generation++;
     _query = '';
     _results = const <VocabEntry>[];
     _error = null;
+    _isSearching = false;
     _notifyIfAlive();
   }
 

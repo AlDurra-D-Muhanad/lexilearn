@@ -1,10 +1,19 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:lexilearn/data/dictionary/dictionary_models.dart';
+import 'package:lexilearn/data/vocab_repository.dart';
+import 'package:lexilearn/domain/dictionary_pack.dart';
 import 'package:lexilearn/ui/dictionary/dictionary_word_screen.dart';
 import 'package:lexilearn/ui/theme/app_theme.dart';
+import 'package:lexilearn/ui/word_detail/word_detail_screen.dart'
+    show FavoriteButton;
+import 'package:provider/provider.dart';
 
 import '../data/dictionary/dictionary_test_env.dart';
+import '../helpers/gated_favorite_repository.dart';
+import '../helpers/test_env.dart';
 
 /// The word screen, and the long text it has to lay out.
 ///
@@ -169,6 +178,166 @@ void main() {
     final text = tester.widget<Text>(arabic.first);
     expect(text.style?.fontSize, lessThan(30),
         reason: 'a 366-character Arabic string at 30px is unreadable');
+  });
+
+  group('the route that owns the favourite state', () {
+    late TestHarness harness;
+
+    setUp(() async {
+      harness = await TestHarness.create();
+      // The favourite row is foreign-keyed to the dictionary's pack row, which
+      // the app seeds at start-up.
+      await harness.repository.ensureDictionaryPack();
+    });
+    tearDown(() => harness.dispose());
+
+    Widget route(
+      DictionaryEntry entry, {
+      VocabRepository? repository,
+    }) =>
+        Provider<VocabRepository>.value(
+          value: repository ?? harness.repository,
+          child: MaterialApp(
+            theme: AppTheme.light(),
+            builder: (context, child) =>
+                Directionality(textDirection: TextDirection.rtl, child: child!),
+            home: DictionaryWordRoute(entry: entry),
+          ),
+        );
+
+    bool heart(WidgetTester tester) => tester
+        .widget<FavoriteButton>(find.byType(FavoriteButton))
+        .isFavorite;
+
+    testWidgets('a read that fails leaves the heart empty and throws nothing',
+        (tester) async {
+      tester.view.physicalSize = const Size(1080, 2340);
+      tester.view.devicePixelRatio = 3.0;
+      addTearDown(tester.view.reset);
+
+      // Close the database before the route mounts so its `initState` read is
+      // the one that fails. The screen still draws its initial empty heart, and
+      // the failure is not left as an uncaught async exception.
+      await readOutsideFakeAsync(tester, harness.dispose);
+
+      await tester.pumpWidget(route(shortEntry));
+      await settleDatabase(tester);
+
+      expect(tester.takeException(), isNull);
+      expect(find.byType(DictionaryWordScreen), findsOneWidget);
+      expect(
+        tester.widget<DictionaryWordScreen>(find.byType(DictionaryWordScreen))
+            .isFavorite,
+        isFalse,
+      );
+      expect(find.byIcon(Icons.favorite_border), findsOneWidget,
+          reason: 'the AppBar action stays an empty heart');
+      expect(find.byIcon(Icons.favorite), findsNothing);
+    });
+
+    testWidgets('a stale read cannot undo a heart the user just filled',
+        (tester) async {
+      final repository = GatedFavoriteRepository(harness);
+      final read = Completer<bool>();
+      repository.readGate = read;
+
+      await tester.pumpWidget(route(shortEntry, repository: repository));
+      await tester.pump();
+      expect(repository.readCalls, 1);
+      expect(heart(tester), isFalse);
+
+      await tester.tap(find.byType(FavoriteButton));
+      await tester.pump();
+      expect(heart(tester), isTrue);
+      expect(repository.writes, hasLength(1));
+      expect(repository.writes.single.packKey, dictionaryFavoritesPackKey);
+      expect(repository.writes.single.entryId, dictionaryEntryId(shortEntry.norm));
+
+      // The initial read finally answers with the old, un-saved value. It began
+      // before the tap and must not overwrite the newer intent.
+      read.complete(false);
+      await settleDatabase(tester);
+      expect(heart(tester), isTrue,
+          reason: 'the stale read is ignored once a toggle happened');
+      expect(repository.readCalls, 1);
+
+      repository.releaseWrite(0);
+      await settleDatabase(tester);
+      expect(heart(tester), isTrue);
+      final saved = await readOutsideFakeAsync(
+        tester,
+        () => harness.repository.isFavorite(
+          packKey: dictionaryFavoritesPackKey,
+          entryId: dictionaryEntryId(shortEntry.norm),
+        ),
+      );
+      expect(saved, isTrue);
+    });
+
+    testWidgets('older failed writes never roll back a newer tap', (
+      tester,
+    ) async {
+      final repository = GatedFavoriteRepository(harness);
+      await tester.pumpWidget(route(shortEntry, repository: repository));
+      await settleDatabase(tester);
+      expect(heart(tester), isFalse);
+
+      // Three quick taps: on, off, on. The first two writes fail while the
+      // third is the latest intent.
+      await tester.tap(find.byType(FavoriteButton));
+      await tester.pump();
+      await tester.tap(find.byType(FavoriteButton));
+      await tester.pump();
+      await tester.tap(find.byType(FavoriteButton));
+      await tester.pump();
+      expect(heart(tester), isTrue);
+      expect(repository.writes, hasLength(1),
+          reason: 'the second write waits for the first');
+
+      repository.releaseWrite(0, fail: true);
+      await settleDatabase(tester);
+      expect(repository.writes, hasLength(2));
+      expect(heart(tester), isTrue,
+          reason: 'the first failure must not undo the third tap');
+
+      repository.releaseWrite(1, fail: true);
+      await settleDatabase(tester);
+      expect(repository.writes, hasLength(3));
+      expect(heart(tester), isTrue,
+          reason: 'the second failure must not undo the third tap');
+
+      repository.releaseWrite(2);
+      await settleDatabase(tester);
+      expect(repository.writes.map((write) => write.isFavorite),
+          <bool>[true, false, true]);
+      expect(repository.maxActiveWrites, 1);
+      expect(heart(tester), isTrue);
+      final saved = await readOutsideFakeAsync(
+        tester,
+        () => harness.repository.isFavorite(
+          packKey: dictionaryFavoritesPackKey,
+          entryId: dictionaryEntryId(shortEntry.norm),
+        ),
+      );
+      expect(saved, isTrue);
+    });
+
+    testWidgets('a failed latest write puts the heart back', (tester) async {
+      final repository = GatedFavoriteRepository(harness);
+      await tester.pumpWidget(route(shortEntry, repository: repository));
+      await settleDatabase(tester);
+      expect(heart(tester), isFalse);
+
+      await tester.tap(find.byType(FavoriteButton));
+      await tester.pump();
+      expect(heart(tester), isTrue);
+      expect(repository.writes, hasLength(1));
+
+      repository.releaseWrite(0, fail: true);
+      await settleDatabase(tester);
+      expect(heart(tester), isFalse,
+          reason: 'nothing newer owns the heart, so the failure reverts it');
+    });
   });
 }
 

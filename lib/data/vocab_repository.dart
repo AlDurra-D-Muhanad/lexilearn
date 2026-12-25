@@ -137,9 +137,9 @@ class VocabRepository {
       if (dictionary != null) _dictionarySummary(installed),
       ..._withStarterTitle(stored),
     ];
-    final favourites = await myFavourites();
-    if (favourites.isNotEmpty) {
-      summaries.add(_favouritesSummary(favourites.length));
+    final favouriteCount = await _favorites.count();
+    if (favouriteCount > 0) {
+      summaries.add(_favouritesSummary(favouriteCount));
     }
     // **An empty custom dictionary is not a pack.** A row exists so its words
     // can have a parent, and it stays when the last word is deleted so the
@@ -150,6 +150,15 @@ class VocabRepository {
       (summary) =>
           summary.packKey == customDictionaryPackKey && summary.entryCount == 0,
     );
+    // **The dictionary is the default pack, and the default is the first row**
+    // because `HomeShell` takes the first pack as the active one. Its row can
+    // share `imported_at` with the starter set on a pinned clock, so the order
+    // is stated here rather than left to SQLite's tie-break.
+    final dictionaryIndex =
+        summaries.indexWhere((summary) => summary.packKey == dictionaryPackKey);
+    if (dictionaryIndex > 0) {
+      summaries.insert(0, summaries.removeAt(dictionaryIndex));
+    }
     return summaries;
   }
 
@@ -320,13 +329,21 @@ class VocabRepository {
   /// sample in Dart would leave a different-sized pool every day and would
   /// eventually deal the same word twice in a week. The store answers the
   /// question in SQL, over the whole file.
+  ///
+  /// **The pool is stable, and the calendar does the rotating.** The card
+  /// rotates through the pool with `WordOfTheDay.pick`, which already advances
+  /// by one entry per day. Salting the pool by the day as well changed both the
+  /// pool and the position every midnight, so the card jumped unpredictably,
+  /// repeating some words and skipping others. A fixed salt keeps the pool the
+  /// same and lets the daily index be a real rotation through it.
   Future<List<VocabEntry>> wordOfTheDayPool(String packKey) async {
     if (packKey != dictionaryPackKey) return entries(packKey);
     final engine = _dictionary;
     if (engine == null) return const <VocabEntry>[];
     final heads = await engine.wordOfTheDayEntries(
       limit: dictionaryStudyPoolSize,
-      salt: _studySalt(),
+      // Stable on purpose: `WordOfTheDay.pick` is the day's rotation.
+      salt: 0,
     );
     return <VocabEntry>[for (final head in heads) _toVocabEntry(head)];
   }
@@ -373,12 +390,29 @@ class VocabRepository {
     }
     final key = normaliseCustomTerm(word);
     final entry = customEntry(term: word, meaning: definition);
+    late VocabEntry stored;
     await _db.transaction((txn) async {
       final existing =
           await _packs.entriesOf(customDictionaryPackKey, executor: txn);
       if (existing.any((row) => normaliseCustomTerm(row.term) == key)) {
         throw const CustomDictionaryException(
             'هذه الكلمة موجودة في قاموسك بالفعل.');
+      }
+      // **A digest collision must not overwrite an existing word.**
+      // `customEntryId` is a 24-bit digest, so two different terms can share an
+      // id; `insertEntry` aborts on a duplicate primary key, which would make
+      // adding the second word fail. The earlier word keeps its id and the new
+      // one gets a deterministic suffix until the id is free.
+      final ids = existing.map((row) => row.id).toSet();
+      stored = entry;
+      if (ids.contains(stored.id)) {
+        for (var suffix = 2;; suffix++) {
+          final candidate = '${entry.id}-$suffix';
+          if (!ids.contains(candidate)) {
+            stored = entry.copyWith(id: candidate);
+            break;
+          }
+        }
       }
       await _packs.insertPackRow(
         PackSummary(
@@ -397,14 +431,14 @@ class VocabRepository {
       );
       await _packs.insertEntry(
         customDictionaryPackKey,
-        entry,
+        stored,
         sortIndex: await _packs.nextSortIndex(customDictionaryPackKey,
             executor: txn),
         executor: txn,
       );
       await _packs.refreshEntryCount(customDictionaryPackKey, executor: txn);
     });
-    return entry;
+    return stored;
   }
 
   /// Removes one word from the user's own dictionary.
@@ -518,10 +552,12 @@ class VocabRepository {
   /// pack. A pack of entries it cannot describe would be a lie.
   ///
   /// **The ids are namespaced and stable.** Each entry carries
-  /// `myfav:<sourcePackKey>:<sourceEntryId>`, so the same favourite produces
-  /// the same id on every derivation — the progress recorded against it
-  /// survives a rebuild — and two packs holding the same English word produce
-  /// two different entries under two different ids.
+  /// [myFavouritesEntryId]'s result, which is
+  /// `myfav:<sourcePackKey>:<sourceEntryId>` for the integrated packs (a pack
+  /// key containing a colon is percent-escaped), so the same favourite
+  /// produces the same id on every derivation — the progress recorded against
+  /// it survives a rebuild — and two packs holding the same English word
+  /// produce two different entries under two different ids.
   ///
   /// **The order is the favourites table's own**, because the table is asked
   /// for it rather than assumed: the derived pack has to read the same on
@@ -541,12 +577,12 @@ class VocabRepository {
   /// the user would see a word in one and not the other.
   ///
   /// **[namespaced] is the difference between the two views, and it is only the
-  /// id.** The derived pack's entries carry
-  /// `myfav:<sourcePackKey>:<sourceEntryId>`, so the same word can be in the
-  /// derived pack twice — once from each source — and the progress recorded
-  /// against it survives a rebuild. The favourites list's entries carry
-  /// **the pack's own ids**, because that list removes a word by writing
-  /// `(pack_key, entry_id)` and the row it has to write is the pack's own.
+  /// id.** The derived pack's entries carry [myFavouritesEntryId]'s result, so
+  /// the same word can be in the derived pack twice — once from each source —
+  /// and the progress recorded against it survives a rebuild. The favourites
+  /// list's entries carry **the pack's own ids**, because that list removes a
+  /// word by writing `(pack_key, entry_id)` and the row it has to write is the
+  /// pack's own.
   Future<List<VocabEntry>> _resolveFavourites(
     List<({String packKey, String entryId})> rows, {
     bool namespaced = false,
@@ -626,11 +662,10 @@ class VocabRepository {
   /// The source of every derived entry, keyed by the derived entry's id.
   ///
   /// **Found by recomputing the id, never by parsing it.** The derived id is
-  /// `myfav:<sourcePackKey>:<sourceEntryId>`, and the source entry id carries a
-  /// colon of its own (`dict:abandon`) while an imported pack's key is
-  /// whatever its file said — so there is no rule that splits the id back into
-  /// its two halves. Recomputing it from the favourites table is exact: those
-  /// rows are the only place the answer can be got right.
+  /// built by [myFavouritesEntryId], which escapes a colon in the source pack
+  /// key, and the source entry id carries colons of its own (`dict:abandon`).
+  /// Recomputing it from the favourites table is exact: those rows are the only
+  /// place the answer can be got right, whatever an imported pack key contains.
   ///
   /// **One map, every entry.** A caller that needs the source of many derived
   /// entries — the statistics read every one of them — pays for one query
@@ -674,8 +709,71 @@ class VocabRepository {
     if (packKey == myFavouritesPackKey) {
       return SearchMatcher.filter(await myFavourites(), query);
     }
+    if (packKey == dictionaryPackKey) {
+      return _searchDictionary(query);
+    }
     return SearchMatcher.filter(await _packs.entriesOf(packKey), query);
   }
+
+  /// Searches the dictionary through its own engine, in the same bands the
+  /// dictionary screen uses.
+  ///
+  /// **The dictionary has no rows in `entries`**, so the generic search path
+  /// used to return an empty list for every query. `_searchDictionary` mirrors
+  /// `DictionarySearchController`'s routing: Arabic queries ask
+  /// `searchArabic`, English queries try the exact/stem lookup and the prefix
+  /// band, then fall back to definition text and finally spelling suggestions
+  /// only when nothing has answered yet. Results are deduplicated by norm so a
+  /// word reached by more than one band is shown once.
+  Future<List<VocabEntry>> _searchDictionary(String query) async {
+    final engine = _dictionary;
+    final trimmed = query.trim();
+    if (engine == null || trimmed.isEmpty) return const <VocabEntry>[];
+    final entries = <VocabEntry>[];
+    final seen = <String>{};
+    void add(DictionaryEntry head) {
+      if (!seen.add(head.norm)) return;
+      entries.add(_toVocabEntry(head));
+    }
+
+    if (_queryWritesArabic(trimmed)) {
+      for (final hit in await engine.searchArabic(trimmed)) {
+        add(hit.entry);
+      }
+      return entries;
+    }
+
+    final lookup = await engine.lookupEnglish(trimmed);
+    if (lookup is ExactWord) {
+      add(lookup.entry);
+    } else if (lookup is StemSuggestion) {
+      add(lookup.entry);
+    }
+    for (final entry in await engine.searchEnglishPrefix(trimmed)) {
+      add(entry);
+    }
+    if (entries.isEmpty) {
+      for (final entry in await engine.searchEnglishText(trimmed)) {
+        add(entry);
+      }
+    }
+    if (entries.isEmpty) {
+      final near = await engine.spellingSuggestions(trimmed);
+      for (final suggestion in near.suggestions) {
+        add(suggestion.entry);
+      }
+    }
+    return entries;
+  }
+
+  /// Whether [value] carries an Arabic letter, using the same Unicode blocks
+  /// as `DictionarySearchController`.
+  static bool _queryWritesArabic(String value) => value.runes.any(
+        (rune) =>
+            (rune >= 0x0600 && rune <= 0x06FF) ||
+            (rune >= 0x0750 && rune <= 0x077F) ||
+            (rune >= 0x08A0 && rune <= 0x08FF),
+      );
 
   Future<VocabPack> importPack(String jsonText) async {
     // Decode first: a bad file must never reach the database, so a failed
@@ -702,6 +800,13 @@ class VocabRepository {
   /// would make the one pack the user created by hand the one pack a restore
   /// cannot bring back.
   ///
+  /// **The two built-in packs are reserved too.** A `.json` file may not claim
+  /// `english_ar_v1` or `dictionary_en_ar`: both are installed by the app, and
+  /// a file using either key would pretend to be shipped data or replace the
+  /// built-in row. The starter set is allowed in a backup (so it can be
+  /// restored as bundled), but the dictionary is never part of a backup and is
+  /// refused there as well as from pack files.
+  ///
   /// **Checked before anything is written**, so a refused import leaves the
   /// device exactly as it was.
   void _refuseReservedKey(String packId, {bool fromBackup = false}) {
@@ -710,11 +815,27 @@ class VocabRepository {
           'This file claims the reserved pack id "my_favourites", which belongs '
           'to "My favourites" and cannot be imported.');
     }
+    if (packId == dictionaryPackKey) {
+      throw PackDecodeException(
+          fromBackup
+              ? 'This backup claims the reserved pack id "$dictionaryPackKey", '
+                  'which belongs to the built-in dictionary. The dictionary is '
+                  'reference data and is never carried in a backup.'
+              : 'This file claims the reserved pack id "$dictionaryPackKey", '
+                  'which belongs to the built-in dictionary and cannot be '
+                  'imported as a pack.');
+    }
     if (!fromBackup && packId == customDictionaryPackKey) {
       throw const PackDecodeException(
           'This file claims the reserved pack id "my_dictionary", which belongs '
           'to the dictionary you wrote yourself and cannot be imported as a '
           'pack.');
+    }
+    if (!fromBackup && packId == starterPackKey) {
+      throw const PackDecodeException(
+          'This file claims the reserved pack id "english_ar_v1", which belongs '
+          'to the starter set that ships with the app and cannot be imported as '
+          'a pack.');
     }
   }
 
@@ -737,6 +858,16 @@ class VocabRepository {
         '"My favourites" is computed from the words you save, and those words '
         'are already in the backup. It is not exported as a pack.');
     }
+    if (packKey == customDictionaryPackKey) {
+      // **The user's own dictionary is a stored pack but still not a pack
+      // file.** `importPack` refuses "my_dictionary" as a reserved key, so
+      // exporting it would write a file this same app can never import again.
+      // Its words already travel in the backup, under their own key.
+      throw const PackDecodeException(
+        'Your own dictionary is not exported as a pack file: "my_dictionary" '
+        'is reserved and cannot be imported again. Export a backup instead to '
+        'carry your words.');
+    }
     final pack = await _packs.getPack(packKey);
     if (pack == null) {
       throw PackDecodeException('No vocabulary pack named "$packKey" is installed.');
@@ -755,6 +886,24 @@ class VocabRepository {
       throw const PackDecodeException(
           '"My favourites" is filled and emptied by the words you save, so it '
           'cannot be deleted. Unsave the words instead.');
+    }
+    // **Defense in depth for the packs the app owns.** The UI hides the delete
+    // control for bundled rows, but the repository is the layer that must not
+    // let a caller delete reference data or a user-authored dictionary by
+    // mistake; deleting the dictionary row would also cascade its favourites,
+    // and deleting the custom dictionary would take every word the user typed.
+    if (packKey == dictionaryPackKey) {
+      throw const PackDecodeException(
+          'The built-in dictionary cannot be deleted. It ships with the app.');
+    }
+    if (packKey == starterPackKey) {
+      throw const PackDecodeException(
+          'The starter set is bundled with the app and cannot be deleted.');
+    }
+    if (packKey == customDictionaryPackKey) {
+      throw const PackDecodeException(
+          '"My dictionary" holds the words you wrote yourself, so the pack '
+          'cannot be deleted. Delete individual words instead.');
     }
     await _packs.deletePack(packKey);
   }
@@ -881,6 +1030,10 @@ class VocabRepository {
     return true;
   }
 
+  /// Closes only the app's own database. The read-only dictionary handle is
+  /// owned by the `DictionaryEngine`, and its `DictionaryController` closes it
+  /// when the app is disposed; closing it here as well would make two owners
+  /// and could close a test fixture another harness still uses.
   Future<void> close() => _db.close();
 
   /// Records one answer.
@@ -1116,16 +1269,41 @@ class VocabRepository {
       final pack = await _packs.getPack(summary.packKey);
       // A pack row whose entries have gone is skipped rather than exported as an
       // empty vocabulary list: it would restore as a real pack that cannot be
-      // searched, quizzed or studied.
-      if (pack != null) packs.add(pack);
+      // searched, quizzed or studied, and the current pack codec rejects an
+      // empty pack anyway. Its progress and favourites are skipped with it so
+      // the file never contains rows naming a pack it does not carry, which
+      // `BackupCodec.decode` refuses as orphans.
+      if (pack == null || pack.entries.isEmpty) continue;
+      packs.add(pack);
       progress.addAll(await _progress.allForPack(summary.packKey));
-      // Read *after* the `getPack` null check above, so a favourite is never
-      // exported for a pack this file does not contain - it would restore as an
-      // insert the foreign key rejects, failing the whole restore.
       for (final entryId in await _favorites.favoritesIn(summary.packKey)) {
         favorites.add(BackupFavorite(packKey: summary.packKey, entryId: entryId));
       }
     }
+    // **Sessions are filtered to packs this file actually carries**, plus the
+    // dictionary and derived favourites keys, which are legitimate without a
+    // pack object of their own. A session belonging to a skipped empty pack (or
+    // a stale row from a deleted pack) would decode as an orphan and make the
+    // whole backup unrestorable.
+    final allowedSessionKeys = <String>{
+      for (final pack in packs) pack.packId,
+      dictionaryPackKey,
+      myFavouritesPackKey,
+    };
+    final recentSessions = await _sessions.recent(limit: 1000);
+    final sessions = <QuizSessionResult>[
+      for (final session in recentSessions)
+        if (allowedSessionKeys.contains(session.packKey)) session,
+    ];
+    // **Settings are backed up with the same strictness they are decoded
+    // with.** Only a known, valid theme value is written; a corrupted or
+    // future row is omitted rather than producing a file the app itself would
+    // refuse to restore.
+    final storedTheme = await _settings.read(themeModeSettingKey);
+    final settings = <String, String>{
+      if (storedTheme != null && themeModeSettingValues.contains(storedTheme))
+        themeModeSettingKey: storedTheme,
+    };
     return BackupCodec.encode(BackupDocument(
       exportedAt: _clock(),
       packs: packs,
@@ -1134,7 +1312,8 @@ class VocabRepository {
       // Capped, deliberately: a year of daily quizzes is a few hundred rows and
       // the file is meant to be readable by a person. There is no screen in the
       // app that would notice the difference.
-      sessions: await _sessions.recent(limit: 1000),
+      sessions: sessions,
+      settings: settings,
     ));
   }
 
@@ -1147,7 +1326,7 @@ class VocabRepository {
   /// [importPack] uses, and for the same reason.
   ///
   /// **CRITICAL: every DAO call inside the transaction receives `executor: txn`,
-  /// and there are TEN of them.** A call made without the transaction's handle
+  /// and there are TWELVE of them.** A call made without the transaction's handle
   /// does not fail fast — **it waits**, with no exception, no log line and no
   /// timeout message you wrote. `docs/engineering-standards.md` §3, and the
   /// mechanism is read out of `sqflite_common-2.5.14` rather than recalled:
@@ -1173,7 +1352,7 @@ class VocabRepository {
   /// whether the table is empty. (Both of those were the wrong story in the first
   /// version of this comment.)
   ///
-  /// The eight, and why each one is easy to forget:
+  /// The original eight, and why each one is easy to forget:
   ///
   /// | # | Call | Easy to forget because |
   /// |---|---|---|
@@ -1186,26 +1365,34 @@ class VocabRepository {
   /// | 7 | `_progress.replace(..., executor: txn)` | written by this task, in the same loop |
   /// | 8 | `_sessions.insert(..., executor: txn)` | same |
   ///
-  /// **And two more, added with the derived pack, for the same reason.** The
-  /// derived pack has **no row in `packs`**, so the loop over the stored packs
-  /// never reaches it — and a restore that leaves its rows behind would leave
-  /// a pack whose contents had just been replaced by somebody else's device's
-  /// contents, carrying progress and sessions that belonged to a different set
-  /// of words. A restore replaces everything; the derived pack's own rows are
-  /// part of "everything".
+  /// **And three more, added with the derived pack and the dictionary
+  /// cleanup on restore, for the same reason.**
+  ///
+  /// The derived pack has **no row in `packs`**, so the loop over the stored
+  /// packs never reaches it — and a restore that leaves its rows behind would
+  /// leave a pack whose contents had just been replaced by somebody else's
+  /// device's contents, carrying progress and sessions that belonged to a
+  /// different set of words. A restore replaces everything; the derived pack's
+  /// own rows are part of "everything". The dictionary row is kept rather than
+  /// deleted, so its favourites do not cascade and must be cleared explicitly.
   ///
   /// | # | Call | Easy to forget because |
   /// |---|---|---|
   /// | 9 | `_progress.reset(myFavouritesPackKey, executor: txn)` | the pack has no row, so nothing in the loop above mentions it |
   /// | 10 | `_sessions.deleteForPack(myFavouritesPackKey, executor: txn)` | same |
+  /// | 11 | `_favorites.clear(dictionaryPackKey, executor: txn)` | the dictionary's row is kept, so its delete cannot cascade |
+  /// | 12 | `_settings.delete` / `_settings.write` for `theme_mode`, `executor: txn` | either one runs on every restore, and the settings table is easy to forget because it was added after the rest of the backup |
   ///
   /// Because the failure mode is a hang and not an error, a missing argument is
   /// invisible to CI. `test/data/vocab_repository_test.dart` → *restore completes
   /// inside five seconds* is the guard: it bounds the future with
   /// `.timeout(Duration(seconds: 5))`, so the regression surfaces as a red test.
-  /// **Its fixture carries a saved word on purpose** — site 6 is only *reached*
-  /// when the file holds a favourite, so without one the guard would sit at 7/8
-  /// and look complete.
+  /// **Its fixture carries a saved word, a progress row, a session, the
+  /// dictionary row and a stored theme on purpose** — site 6 is only *reached*
+  /// when the file holds a favourite, site 11 only when the device carries the
+  /// dictionary row, and site 12 is reached through the theme setting (the
+  /// fixture sets one so the write branch runs), so without them the guard would
+  /// look complete while reaching fewer than twelve.
   Future<int> importBackupJson(String jsonText) async {
     final backup = BackupCodec.decode(jsonText);
     // **The reserved key is checked before the transaction opens**, so a file
@@ -1220,20 +1407,28 @@ class VocabRepository {
       // it.** Sites 2 and 3 below look redundant: `PackDao.deletePack` already
       // deletes `word_progress` and `quiz_sessions` for the pack
       // (`pack_dao.dart:123-126`), so a "simplification" that drops the two
-      // explicit deletes is *semantically* correct and *silently* drops the guard
-      // from 7/7 to 5/7 — sites 2 and 3 become unreachable, nothing fails, and
-      // `test/data/vocab_repository_test.dart`'s executor guard stops proving
-      // anything about them. Kept, and asserted on, so that "it was redundant" is
-      // a reading of this comment rather than a change somebody makes.
+      // explicit deletes is *semantically* correct and *silently* drops them
+      // from the executor guard — sites 2 and 3 are no longer exercised for
+      // ordinary packs, nothing fails, and `test/data/vocab_repository_test.dart`'s
+      // executor guard stops proving anything about them. Kept, and asserted on,
+      // so that "it was redundant" is a reading of this comment rather than a
+      // change somebody makes.
       for (final summary in await _packs.listPacks(executor: txn)) {
         // **The dictionary's row survives a restore.** It is not in the
         // backup - the dictionary is reference data and is never exported -
         // so deleting it here would leave the device with no dictionary pack
-        // at all, and every dictionary favourite would go with it through
-        // the foreign key's cascade. The row has no entries, so keeping it
-        // costs nothing and keeps the favourites that the backup *does* carry
-        // restorable.
-        if (summary.packKey == dictionaryPackKey) continue;
+        // at all. The row itself stays, but the restorable data filed under
+        // its key is replaced just like every other pack's: stale progress,
+        // sessions and favourites from this device must not survive a restore
+        // of a backup that does not contain them. The favourites are cleared
+        // explicitly because the kept row's delete cannot cascade. The backup's
+        // own dictionary favourites are reinserted in the favourites loop below.
+        if (summary.packKey == dictionaryPackKey) {
+          await _progress.reset(summary.packKey, executor: txn);
+          await _sessions.deleteForPack(summary.packKey, executor: txn);
+          await _favorites.clear(summary.packKey, executor: txn);
+          continue;
+        }
         await _progress.reset(summary.packKey, executor: txn);
         await _sessions.deleteForPack(summary.packKey, executor: txn);
         await _packs.deletePack(summary.packKey, executor: txn);
@@ -1258,7 +1453,11 @@ class VocabRepository {
       await _sessions.deleteForPack(myFavouritesPackKey, executor: txn);
       for (final pack in backup.packs) {
         await _packs.insertPack(pack,
-            isBundled: false, importedAt: _clock(), executor: txn);
+            // The starter set is still the app's bundled pack after a restore;
+            // every other pack in a backup came from the user or a file.
+            isBundled: pack.packId == starterPackKey,
+            importedAt: _clock(),
+            executor: txn);
       }
       // Immediately after the packs, and before the other two loops, because
       // `favorites.pack_key` is a foreign key onto `packs(pack_key)`: a saved
@@ -1273,6 +1472,17 @@ class VocabRepository {
       }
       for (final session in backup.sessions) {
         await _sessions.insert(session, executor: txn);
+      }
+      // **The theme is part of the restored state, and restoring it replaces
+      // the device's choice.** A backup with no theme returns the device to
+      // "never chosen" (system) rather than leaving the target's old dark
+      // choice behind. This is site 12 in the executor guard; one of these two
+      // calls always runs, and both take `executor: txn`.
+      final restoredTheme = backup.settings[themeModeSettingKey];
+      if (restoredTheme == null) {
+        await _settings.delete(themeModeSettingKey, executor: txn);
+      } else {
+        await _settings.write(themeModeSettingKey, restoredTheme, executor: txn);
       }
     });
     return backup.packs.length;

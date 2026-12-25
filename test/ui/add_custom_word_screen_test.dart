@@ -3,7 +3,6 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:lexilearn/data/vocab_repository.dart';
 import 'package:lexilearn/domain/custom_dictionary.dart';
 import 'package:lexilearn/ui/custom_dictionary/add_custom_word_screen.dart';
-import 'package:lexilearn/ui/settings/app_overflow_menu.dart';
 import 'package:lexilearn/ui/theme/app_theme.dart';
 import 'package:provider/provider.dart';
 import 'package:provider/single_child_widget.dart';
@@ -24,24 +23,36 @@ const _save = 'حفظ الكلمة';
 const Key _wordField = ValueKey<String>('custom-word-field');
 const Key _meaningField = ValueKey<String>('custom-meaning-field');
 
-/// Mounts the add screen with every provider it and its overflow menu read.
-Widget _host(VocabRepository repository) => MultiProvider(
-  providers: <SingleChildWidget>[
-    Provider<VocabRepository>.value(value: repository),
-    ...appSeamProviders(settings: createAppSettings(repository)),
-  ],
-  child: MaterialApp(
-    theme: AppTheme.light(),
-    darkTheme: AppTheme.dark(),
-    themeMode: ThemeMode.light,
-    builder: (context, child) =>
-        Directionality(textDirection: TextDirection.rtl, child: child!),
-    home: const AddCustomWordScreen(),
-  ),
-);
+/// Mounts the add screen with the repository and the app's seams.
+Widget _host(VocabRepository repository, {double textScale = 1.0}) =>
+    MultiProvider(
+      providers: <SingleChildWidget>[
+        Provider<VocabRepository>.value(value: repository),
+        ...appSeamProviders(settings: createAppSettings(repository)),
+      ],
+      child: MaterialApp(
+        theme: AppTheme.light(),
+        darkTheme: AppTheme.dark(),
+        themeMode: ThemeMode.light,
+        builder: (context, child) => Directionality(
+          textDirection: TextDirection.rtl,
+          child: MediaQuery(
+            data: MediaQuery.of(context).copyWith(
+              textScaler: TextScaler.linear(textScale),
+            ),
+            child: child!,
+          ),
+        ),
+        home: const AddCustomWordScreen(),
+      ),
+    );
 
-Future<void> _pumpAdd(WidgetTester tester, VocabRepository repository) async {
-  await tester.pumpWidget(_host(repository));
+Future<void> _pumpAdd(
+  WidgetTester tester,
+  VocabRepository repository, {
+  double textScale = 1.0,
+}) async {
+  await tester.pumpWidget(_host(repository, textScale: textScale));
   await settleDatabase(tester);
 }
 
@@ -218,19 +229,43 @@ void main() {
     expect(find.textContaining('/100'), findsNothing);
   });
 
-  testWidgets('the overflow menu is at the top-left and back is on the right', (
+  testWidgets('there is no three-dot menu, and back is on the right', (
     tester,
   ) async {
     useAPhone(tester);
     await _pumpAdd(tester, harness.repository);
 
     final width = tester.view.physicalSize.width / tester.view.devicePixelRatio;
-    final menu = tester.getCenter(find.byType(AppOverflowMenu));
     final back = tester.getCenter(find.byTooltip('رجوع'));
 
-    expect(menu.dx, lessThan(width / 2));
+    expect(find.byIcon(Icons.more_vert), findsNothing,
+        reason: 'the three-dot menu was removed app-wide');
     expect(back.dx, greaterThan(width / 2));
     expect(find.text(_title), findsOneWidget);
     expect(find.text(_subtitle), findsOneWidget);
+  });
+
+  testWidgets('the header keeps its floor and grows with the text scale', (
+    tester,
+  ) async {
+    Finder header() => find
+        .ancestor(of: find.text(_title), matching: find.byType(ConstrainedBox))
+        .first;
+
+    useAPhone(tester);
+    await _pumpAdd(tester, harness.repository, textScale: 1.3);
+    expect(tester.takeException(), isNull);
+    expect(tester.getSize(header()).height, greaterThanOrEqualTo(56));
+
+    // On the phone the FittedBox scales the long title down to fit the width,
+    // so the header only exceeds 56 dp where the title is not width-bound; a
+    // wide surface plus 2.2x is where a fixed `SizedBox(height: 56)` shows.
+    tester.view.physicalSize = const Size(1200, 1600);
+    tester.view.devicePixelRatio = 1.0;
+    await _pumpAdd(tester, harness.repository, textScale: 2.2);
+    expect(tester.takeException(), isNull);
+    expect(tester.getSize(header()).height, greaterThan(56),
+        reason: 'the header is a minimum, not a fixed box');
+    expect(find.text(_title), findsOneWidget);
   });
 }

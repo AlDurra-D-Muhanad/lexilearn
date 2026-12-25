@@ -101,6 +101,33 @@ class FavoriteDao {
         conflictAlgorithm: ConflictAlgorithm.replace,
       );
 
+  /// Deletes one pack's saved words, used by a backup restore for the
+  /// dictionary row that survives the restore.
+  ///
+  /// Other packs lose their favourites through `favorites.pack_key`'s cascade
+  /// when the pack row is deleted; the dictionary's row is kept, so its stale
+  /// favourites need this explicit delete instead.
+  Future<void> clear(
+    String packKey, {
+    DatabaseExecutor? executor,
+  }) =>
+      (executor ?? _db).delete(
+        'favorites',
+        where: 'pack_key = ?',
+        whereArgs: <Object?>[packKey],
+      );
+
+  /// How many saved words there are on the device, across every pack.
+  ///
+  /// **One count, not the whole derived pack.** `packs()` needs only the size to
+  /// decide whether «مفضلتي» has anything in it, and resolving every favourite
+  /// against its source pack (and the dictionary engine) just to call `.length`
+  /// made opening the pack list read every saved word.
+  Future<int> count() async {
+    final rows = await _db.rawQuery('SELECT COUNT(*) AS n FROM favorites');
+    return (rows.first['n']! as num).toInt();
+  }
+
   /// Whether one word in [packKey] is saved.
   ///
   /// **`limit: 1` and no `Set`**, because the only caller is the word detail

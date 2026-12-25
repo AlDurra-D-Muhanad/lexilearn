@@ -503,6 +503,50 @@ void main() {
       expect(find.text(_retry), findsOneWidget);
       expect(tester.takeException(), isNull);
     });
+
+    testWidgets('a failed reload keeps the saved rows and says so in a banner',
+        (tester) async {
+      // The list read once with the database open, so it has rows to keep. Then
+      // the database closes before the confirmation is answered: the write
+      // fails, the screen re-reads, and that read fails too. The rows that were
+      // already loaded must stay rather than the failure blanking them.
+      await _favorite(tester, harness.repository, packKey: 'p', entryId: 'a');
+      await _pumpFavorites(tester, harness.repository, packKey: 'p');
+      expect(inFav(_alpha), findsOneWidget);
+
+      closed = true;
+      await readOutsideFakeAsync(tester, harness.dispose);
+
+      await _tap(tester, rowHeart(_alpha));
+      await _writeAndRelist(tester, find.widgetWithText(FilledButton, _remove));
+
+      expect(inFav(_loadFailed), findsOneWidget,
+          reason: 'the banner sits beside the data it did not blank');
+      expect(find.text(_retry), findsOneWidget);
+      expect(inFav(_alpha), findsOneWidget,
+          reason: 'a failed reload must not throw away the rows it already had');
+      expect(inFav(_removeTitle), findsNothing);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('leaving while the remove reload is in flight does not throw',
+        (tester) async {
+      // The route pops while the write/reload pair is still in flight: the
+      // screen's `mounted` guards have to keep the dead state from notifying or
+      // throwing after the tree is gone.
+      await _favorite(tester, harness.repository, packKey: 'p', entryId: 'a');
+      await _pumpFavorites(tester, harness.repository, packKey: 'p');
+
+      closed = true;
+      await readOutsideFakeAsync(tester, harness.dispose);
+
+      await _tap(tester, rowHeart(_alpha));
+      await tester.tap(find.widgetWithText(FilledButton, _remove));
+      await tester.pumpWidget(const SizedBox());
+      await settleDatabase(tester);
+
+      expect(tester.takeException(), isNull);
+    });
   });
 
   group('the brand rules', () {

@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:provider/provider.dart';
 import 'package:provider/single_child_widget.dart';
 
@@ -92,14 +93,11 @@ class _LexiLearnAppState extends State<LexiLearnApp> {
   late final DictionaryController _dictionary = widget.dictionary ??
       DictionaryController.idle();
 
-  /// Whether this state made the dictionary controller, and so owns it.
-  ///
-  /// **A controller that was handed in is not disposed here.** The app is
-  /// given one by `main.dart`, which built it with the asset loader and the
-  /// file system; disposing it at the end of the app's life would tear down
-  /// something the caller still holds. The idle one this state creates is its
-  /// own, and its own is disposed.
-  bool get _ownsDictionary => widget.dictionary == null;
+  /// **The app owns the controller it runs, including one handed in from
+  /// `main.dart`.** The composition root builds the controller and hands over
+  /// the only reference, so showing the app and tearing it down is one
+  /// lifecycle: disposing closes the dictionary's read-only database handle.
+  /// The idle controller follows the same rule; disposing one twice is safe.
 
   @override
   void initState() {
@@ -125,7 +123,7 @@ class _LexiLearnAppState extends State<LexiLearnApp> {
   @override
   void dispose() {
     _settings.dispose();
-    if (_ownsDictionary) _dictionary.dispose();
+    _dictionary.dispose();
     super.dispose();
   }
 
@@ -173,6 +171,18 @@ class _LexiLearnAppState extends State<LexiLearnApp> {
           // what makes the value `AppSettingsController` reads back out of SQLite
           // do anything at all.
           themeMode: _settings.mode,
+          // **Material's own Arabic, not the English fallback.** Without the
+          // global delegates every framework-provided string — the back
+          // button's tooltip, date pickers, text-selection menus, the
+          // semantics labels Material builds — was the default English, in an
+          // app whose own chrome is Arabic end to end.
+          localizationsDelegates: const <LocalizationsDelegate<dynamic>>[
+            GlobalMaterialLocalizations.delegate,
+            GlobalWidgetsLocalizations.delegate,
+            GlobalCupertinoLocalizations.delegate,
+          ],
+          supportedLocales: const <Locale>[Locale('ar')],
+          locale: const Locale('ar'),
           navigatorObservers:
               widget.navigatorObservers ?? const <NavigatorObserver>[],
           // Arabic-first RTL. Set once here rather than per screen, so a route

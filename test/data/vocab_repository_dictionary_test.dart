@@ -1,7 +1,9 @@
 import 'dart:convert';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:lexilearn/domain/backup_document.dart';
 import 'package:lexilearn/domain/dictionary_pack.dart';
+import 'package:lexilearn/domain/pack_codec.dart';
 import 'package:lexilearn/data/vocab_repository.dart';
 import 'package:lexilearn/domain/vocab_entry.dart';
 import 'package:lexilearn/domain/vocab_pack.dart';
@@ -241,10 +243,58 @@ void main() {
     });
 
     test('the dictionary pack is not exportable as a pack', () async {
-      expect(
-        () => repository.exportPackJson(dictionaryPackKey),
-        throwsA(isA<Object>()),
+      await expectLater(
+        repository.exportPackJson(dictionaryPackKey),
+        throwsA(isA<PackDecodeException>()
+            .having((e) => e.message, 'message', contains('dictionary'))
+            .having((e) => e.message, 'message', contains('reference data'))),
       );
+    });
+
+    test('a restore replaces stale dictionary progress, sessions, favourites',
+        () async {
+      await repository.setFavorite(
+        packKey: dictionaryPackKey,
+        entryId: dictionaryEntryId('child'),
+        isFavorite: true,
+      );
+      await repository.recordAnswer(
+        packKey: dictionaryPackKey,
+        entryId: dictionaryEntryId('child'),
+        wasCorrect: true,
+      );
+      await repository.finishSession(
+        packKey: dictionaryPackKey,
+        startedAt: DateTime.utc(2026, 10, 14, 9),
+        totalQuestions: 4,
+        correctCount: 3,
+      );
+
+      final emptyBackup = jsonEncode(<String, Object?>{
+        'kind': 'backup',
+        'schemaVersion': BackupDocument.currentSchemaVersion,
+        'exportedAt': '2026-10-14T00:00:00Z',
+        'packs': <Object?>[],
+        'progress': <Object?>[],
+        'sessions': <Object?>[],
+        'favorites': <Object?>[],
+      });
+      await repository.importBackupJson(emptyBackup);
+
+      expect((await repository.packs()).map((p) => p.packKey),
+          contains(dictionaryPackKey),
+          reason: 'the dictionary row itself survives a restore');
+      expect(
+        await repository.isFavorite(
+          packKey: dictionaryPackKey,
+          entryId: dictionaryEntryId('child'),
+        ),
+        isFalse,
+        reason: 'a favourite absent from the backup must not linger',
+      );
+      final stats = await repository.stats(dictionaryPackKey);
+      expect(stats.totalAttempts, 0);
+      expect(stats.recentSessions, isEmpty);
     });
 
     test('a restore leaves the dictionary pack alone, and its favourites too',
@@ -269,6 +319,79 @@ void main() {
         isTrue,
         reason: 'a saved dictionary word has to survive a restore',
       );
+    });
+  });
+
+  group('searching the dictionary pack', () {
+    Future<DictionaryFixture> attach() async {
+      final fixture = await DictionaryFixture.open();
+      addTearDown(fixture.close);
+      repository.attachDictionary(fixture.engine);
+      return fixture;
+    }
+
+    test('returns nothing before the dictionary engine is attached', () async {
+      expect(
+        await repository.search(packKey: dictionaryPackKey, query: 'child'),
+        isEmpty,
+        reason: 'the dictionary has no rows in entries to search instead',
+      );
+    });
+
+    test('a blank query returns nothing rather than the whole dictionary',
+        () async {
+      await attach();
+      expect(await repository.search(packKey: dictionaryPackKey, query: '   '),
+          isEmpty);
+    });
+
+    test('an English query returns the exact headword, then its prefix band',
+        () async {
+      await attach();
+
+      final results =
+          await repository.search(packKey: dictionaryPackKey, query: 'child');
+
+      expect(results, isNotEmpty);
+      expect(results.first.term, 'child',
+          reason: 'the exact headword comes first');
+      expect(results.first.id, dictionaryEntryId('child'));
+      expect(results.first.translations, isNotEmpty,
+          reason: 'a dictionary hit is a usable entry, with its meanings');
+      expect(
+        results.map((entry) => entry.term),
+        containsAll(<String>[
+          'childhood',
+          'childish',
+          'childless',
+          'childbirth',
+        ]),
+        reason: 'the prefix band must not be hidden by the exact hit',
+      );
+      // Every row is one headword: no headword is reached twice by two bands.
+      expect(results.map((entry) => entry.id).toSet().length, results.length);
+    });
+
+    test('an Arabic query searches the Arabic key and is deduplicated by norm',
+        () async {
+      final fixture = await attach();
+
+      final hits = await fixture.engine.searchArabic('مدرسه');
+      final expectedTerms = <String>[];
+      final seenNorms = <String>{};
+      for (final hit in hits) {
+        if (seenNorms.add(hit.entry.norm)) expectedTerms.add(hit.entry.word);
+      }
+
+      final results = await repository.search(
+          packKey: dictionaryPackKey, query: 'مدرسه');
+
+      expect(results, isNotEmpty);
+      expect(results.map((entry) => entry.term).toList(), expectedTerms);
+      expect(results.map((entry) => entry.term), contains('school'));
+      expect(results.map((entry) => entry.id).toSet().length, results.length,
+          reason: 'a headword reached by more than one band appears once');
+      expect(results.first.id, startsWith('dict:'));
     });
   });
 }

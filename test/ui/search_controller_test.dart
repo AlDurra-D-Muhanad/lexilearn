@@ -1,7 +1,11 @@
+import 'dart:async';
+
 import 'package:flutter_test/flutter_test.dart';
+import 'package:lexilearn/data/vocab_repository.dart';
 import 'package:lexilearn/domain/vocab_entry.dart';
 import 'package:lexilearn/domain/vocab_pack.dart';
 import 'package:lexilearn/ui/search/search_controller.dart';
+import 'package:sqflite/sqflite.dart' show Database;
 
 import '../helpers/test_env.dart';
 
@@ -69,22 +73,18 @@ void main() {
   });
 
   test('a failing read reports a readable error instead of throwing', () async {
-    // A row whose `translations` column is not JSON makes `entriesOf` throw a
-    // `FormatException` from inside `jsonDecode`. This is the case the
-    // controller's `error` field exists for, and it must not escape into the
-    // widget tree: `search` is called from a timer.
-    await harness.database.insert('entries', <String, Object?>{
-      'entry_id': 'corrupt-1',
-      'pack_key': 'p',
-      'term': 'corrupt',
-      'translations': 'not json at all',
-      'sort_index': 99,
-    });
-
+    // A malformed JSON column now degrades to empty rather than failing the
+    // read (see `test/data/pack_dao_test.dart`), so the failure the controller's
+    // `error` field exists for is a database error. Hide the table for one
+    // search; the exception must not escape into the widget tree, because
+    // `search` is called from a timer.
+    await harness.database
+        .execute('ALTER TABLE entries RENAME TO entries_hidden');
     await controller.search('buried', packKey: 'p');
     expect(controller.error, isNotNull);
-    expect(controller.error, isA<FormatException>());
     expect(controller.results, isEmpty);
+    await harness.database
+        .execute('ALTER TABLE entries_hidden RENAME TO entries');
   });
 
   test('clear resets query and results', () async {
@@ -145,24 +145,15 @@ void main() {
   });
 
   test('an error does not survive the next successful search', () async {
-    await harness.database.insert('entries', <String, Object?>{
-      'entry_id': 'corrupt-1',
-      'pack_key': 'p',
-      'term': 'corrupt',
-      'translations': 'not json at all',
-      'sort_index': 99,
-    });
+    await harness.database
+        .execute('ALTER TABLE entries RENAME TO entries_hidden');
     await controller.search('buried', packKey: 'p');
     expect(controller.error, isNotNull);
 
-    // Repair the row the way a pack re-import would, then search again. The
+    // Repair the read the way a pack re-import would, then search again. The
     // stale error must be gone, not merely overwritten by the next failure.
-    await harness.database.update(
-      'entries',
-      <String, Object?>{'translations': '["مدفون"]'},
-      where: 'entry_id = ?',
-      whereArgs: <Object?>['corrupt-1'],
-    );
+    await harness.database
+        .execute('ALTER TABLE entries_hidden RENAME TO entries');
     await controller.search('buried', packKey: 'p');
     expect(controller.error, isNull);
     expect(controller.results.single.term, 'Buried');
@@ -189,4 +180,95 @@ void main() {
 
     await expectLater(inFlight, completes);
   });
+
+  group('overlapping searches', () {
+    late _GatedSearchRepository gated;
+    late SearchController racy;
+
+    const older = VocabEntry(id: 'old', term: 'older', translations: ['أقدم']);
+    const newer = VocabEntry(id: 'new', term: 'newer', translations: ['أحدث']);
+
+    setUp(() {
+      gated = _GatedSearchRepository(harness.database);
+      racy = SearchController(repository: gated);
+    });
+
+    tearDown(() => racy.dispose());
+
+    test('a slower earlier answer cannot overwrite the newer query', () async {
+      final first = racy.search('old', packKey: 'p');
+      final second = racy.search('new', packKey: 'p');
+
+      gated.gate('new').complete(<VocabEntry>[newer]);
+      await second;
+      gated.gate('old').complete(<VocabEntry>[older]);
+      await first;
+
+      expect(racy.query, 'new');
+      expect(racy.results.single.term, 'newer');
+      expect(racy.isSearching, isFalse);
+    });
+
+    test('a slower earlier failure cannot clear the newer answer', () async {
+      final first = racy.search('old', packKey: 'p');
+      final second = racy.search('new', packKey: 'p');
+
+      gated.gate('new').complete(<VocabEntry>[newer]);
+      await second;
+      gated.gate('old').completeError(StateError('old read failed'));
+      await first;
+
+      expect(racy.error, isNull);
+      expect(racy.results.single.term, 'newer');
+      expect(racy.isSearching, isFalse);
+    });
+
+    test('a stale answer does not notify after the newer one landed', () async {
+      final first = racy.search('old', packKey: 'p');
+      final second = racy.search('new', packKey: 'p');
+      gated.gate('new').complete(<VocabEntry>[newer]);
+      await second;
+
+      var notifications = 0;
+      racy.addListener(() => notifications++);
+      gated.gate('old').complete(<VocabEntry>[older]);
+      await first;
+
+      expect(notifications, 0);
+      expect(racy.results.single.term, 'newer');
+    });
+
+    test('clear discards an in-flight search', () async {
+      final inFlight = racy.search('old', packKey: 'p');
+      racy.clear();
+      expect(racy.query, isEmpty);
+      expect(racy.isSearching, isFalse);
+
+      gated.gate('old').complete(<VocabEntry>[older]);
+      await inFlight;
+
+      expect(racy.query, isEmpty);
+      expect(racy.results, isEmpty);
+      expect(racy.isSearching, isFalse);
+    });
+  });
+}
+
+/// A repository whose reads are held open per query so two searches can finish
+/// out of order on purpose.
+class _GatedSearchRepository extends VocabRepository {
+  _GatedSearchRepository(Database database) : super(database: database);
+
+  final Map<String, Completer<List<VocabEntry>>> _gates =
+      <String, Completer<List<VocabEntry>>>{};
+
+  Completer<List<VocabEntry>> gate(String query) =>
+      _gates.putIfAbsent(query, Completer<List<VocabEntry>>.new);
+
+  @override
+  Future<List<VocabEntry>> search({
+    required String packKey,
+    required String query,
+  }) =>
+      gate(query).future;
 }

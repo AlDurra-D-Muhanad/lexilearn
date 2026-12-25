@@ -1,7 +1,9 @@
+import 'dart:async';
 import 'dart:math';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:lexilearn/data/pack_dao.dart';
 import 'package:lexilearn/data/vocab_repository.dart';
 import 'package:lexilearn/design/design_tokens.dart';
 import 'package:lexilearn/domain/vocab_entry.dart';
@@ -16,6 +18,7 @@ import 'package:lexilearn/ui/wallpaper/nature_photo.dart';
 import 'package:lexilearn/ui/wallpaper/wallpaper_catalog.dart';
 import 'package:provider/provider.dart';
 import 'package:provider/single_child_widget.dart';
+import 'package:sqflite/sqflite.dart' show Database;
 
 import '../helpers/test_env.dart';
 
@@ -31,6 +34,8 @@ const _dontKnowIt = 'لا أعرف';
 const _reveal = 'عرض المعنى';
 const _swipeHint = 'السحب للتالي';
 const _loading = 'جارٍ التحميل…';
+const _loadFailed = 'تعذّر تحميل البطاقات.';
+const _retry = 'إعادة المحاولة';
 const _finished = 'انتهت الجلسة';
 const _emptyPack = 'لا توجد بطاقات بعد';
 
@@ -146,6 +151,11 @@ Finder inDeck(String text) =>
 /// a vocabulary app — a fixed seed in the screen would give every user the same
 /// deck — and useless to a test that has to name the term it is looking for.
 /// Same shape, and the same reason, as `StatsScreen`'s optional controller.
+/// The clock the injected controllers read, so tests decide when the
+/// double-tap debounce window has passed rather than depending on how long the
+/// test machine took between two taps.
+var _testNow = DateTime.utc(2026, 10, 14, 12);
+
 Future<FlashcardController> _dealt(
   WidgetTester tester, {
   int cardCount = 3,
@@ -157,6 +167,7 @@ Future<FlashcardController> _dealt(
     packKey: 'en_ar',
     cardCount: cardCount,
     random: Random(seed),
+    clock: () => _testNow,
   );
   addTearDown(controller.dispose);
   await tester.runAsync(() async {
@@ -174,6 +185,7 @@ Future<void> _pumpDeck(
   String packKey = 'en_ar',
   Brightness brightness = Brightness.light,
   FlashcardController? controller,
+  double textScale = 1.0,
 }) async {
   await tester.pumpWidget(
     _DeckApp(
@@ -182,6 +194,7 @@ Future<void> _pumpDeck(
       brightness: brightness,
       settings: createAppSettings(harness.repository),
       controller: controller,
+      textScale: textScale,
     ),
   );
   await _settleDeck(tester);
@@ -250,6 +263,10 @@ Future<void> _tapAction(WidgetTester tester, Finder finder) async {
   await tester.pumpAndSettle();
   await tester.tap(finder);
   await _settleDeck(tester);
+  // A deliberate tap on the next card, not the second half of a double tap:
+  // move the injected clock past the controller's debounce window. A
+  // double-tap test taps twice directly instead of going through this helper.
+  _testNow = _testNow.add(FlashcardController.answerDebounce);
 }
 
 late TestHarness harness;
@@ -537,6 +554,41 @@ void main() {
       expect(style.foregroundColor?.resolve(<WidgetState>{}), AppColors.accentInk(false));
       expect(find.widgetWithText(FilledButton, _reveal), findsNothing);
       expect(find.widgetWithText(OutlinedButton, _reveal), findsNothing);
+    });
+
+    testWidgets('the answer buttons keep their floor and grow at large text',
+        (tester) async {
+      // **A minimum, not a fixed height.** The pill is 52 dp at the default
+      // text size; a tight 52-dp box used to clip the labels once the user's
+      // text scale grew. The labels sit inside 52 dp well past 1.3x, so the
+      // growth is pinned where the label really exceeds the floor (the button
+      // has no vertical padding; labelLarge is 20 dp at 1x, so 2.8x is 56 dp).
+      // A wide surface keeps the AppBar out of the way of this assertion.
+      tester.view.physicalSize = const Size(1200, 1600);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      await _pumpDeck(tester, textScale: 1.3, controller: await _dealt(tester));
+      expect(tester.takeException(), isNull);
+      expect(
+        tester.getSize(find.widgetWithText(FilledButton, _knowIt)).height,
+        greaterThanOrEqualTo(52),
+      );
+      expect(
+        tester.getSize(find.widgetWithText(OutlinedButton, _dontKnowIt)).height,
+        greaterThanOrEqualTo(52),
+      );
+
+      await _pumpDeck(tester, textScale: 2.8, controller: await _dealt(tester));
+      expect(tester.takeException(), isNull);
+      final know = tester.getSize(find.widgetWithText(FilledButton, _knowIt));
+      final dont =
+          tester.getSize(find.widgetWithText(OutlinedButton, _dontKnowIt));
+      expect(know.height, greaterThan(52),
+          reason: 'the pill grows with its label instead of clipping it');
+      expect(dont.height, greaterThan(52),
+          reason: 'both buttons follow the same floor');
+      expect(know.height, closeTo(dont.height, 0.5));
     });
 
     testWidgets('no button on this screen declares or paints an elevation shadow',
@@ -853,10 +905,23 @@ void main() {
 
     testWidgets('a pack with no words says so instead of dealing an empty deck',
         (tester) async {
+      // `importPack` refuses an empty pack now, so the row is written through
+      // the DAO: a database that already holds one from an older build must
+      // still show the screen's empty state rather than dealing an empty deck.
       await readOutsideFakeAsync(
         tester,
-        () => harness.repository.importPack('{"schemaVersion":1,"packId":"empty",'
-            '"title":"E","sourceLanguage":"en","targetLanguage":"ar","entries":[]}'),
+        () => PackDao(harness.database).insertPack(
+          const VocabPack(
+            schemaVersion: 1,
+            packId: 'empty',
+            title: 'E',
+            sourceLanguage: 'en',
+            targetLanguage: 'ar',
+            entries: <VocabEntry>[],
+          ),
+          isBundled: false,
+          importedAt: DateTime.utc(2026, 10, 14, 12),
+        ),
       );
 
       await _pumpDeck(tester, packKey: 'empty');
@@ -972,6 +1037,218 @@ void main() {
       expect(tester.takeException(), isNull);
     });
   });
+
+  group('a pack switch and a failed read', () {
+    testWidgets('a failed read shows a retry notice instead of loading for ever',
+        (tester) async {
+      final repository = _GatedEntriesRepository(harness.database)
+        ..failEntries = 1;
+      await tester.pumpWidget(_DeckApp(
+        repository: repository,
+        packKey: 'en_ar',
+        brightness: Brightness.light,
+        settings: createAppSettings(repository),
+      ));
+      await _settleDeck(tester);
+
+      expect(inDeck(_loadFailed), findsOneWidget);
+      expect(inDeck(_loading), findsNothing);
+      expect(find.byType(NaturePhoto), findsNothing);
+      final retry = find.widgetWithText(TextButton, _retry);
+      expect(retry, findsOneWidget);
+
+      await tester.tap(retry);
+      await _settleDeck(tester);
+
+      expect(inDeck(_loadFailed), findsNothing);
+      expect(inDeck(_loading), findsNothing);
+      expect(find.byType(NaturePhoto), findsOneWidget);
+    });
+
+    testWidgets('a pack switch shows the loading notice until the new deck lands',
+        (tester) async {
+      final repository = _GatedEntriesRepository(harness.database);
+      final secondGate = repository.gate('second');
+      final settings = createAppSettings(repository);
+
+      await tester.pumpWidget(_DeckApp(
+        repository: repository,
+        packKey: 'en_ar',
+        brightness: Brightness.light,
+        settings: settings,
+      ));
+      await _settleDeck(tester);
+      expect(find.byType(NaturePhoto), findsOneWidget);
+      expect(inDeck(_loading), findsNothing);
+
+      await tester.pumpWidget(_DeckApp(
+        repository: repository,
+        packKey: 'second',
+        brightness: Brightness.light,
+        settings: settings,
+      ));
+      await tester.pump();
+
+      expect(inDeck(_loading), findsOneWidget,
+          reason: 'the new pack is still loading');
+      expect(find.byType(NaturePhoto), findsNothing,
+          reason: "the previous pack's card must not linger under the new pack");
+      expect(find.widgetWithText(FilledButton, _knowIt), findsNothing);
+
+      secondGate.complete(const <VocabEntry>[
+        VocabEntry(id: 'z1', term: 'zephyr', translations: <String>['زفير']),
+      ]);
+      await tester.pumpAndSettle();
+      await _settleDeck(tester);
+
+      expect(inDeck(_loading), findsNothing);
+      expect(inDeck('zephyr'), findsOneWidget);
+      expect(find.byType(NaturePhoto), findsOneWidget);
+    });
+  });
+
+  group('the swipe gesture', () {
+    testWidgets('a horizontal drag in either direction advances as "don\'t know"',
+        (tester) async {
+      final controller = await _dealt(tester, cardCount: 3);
+      await _pumpDeck(tester, controller: controller);
+      final first = controller.current!.id;
+
+      await tester.drag(find.byType(NaturePhoto), const Offset(120, 0));
+      await tester.pumpAndSettle();
+      await _settleDeck(tester);
+
+      expect(controller.index, 1);
+      expect(controller.knownCount, 0,
+          reason: 'a swipe does not claim knowledge');
+      expect(controller.current?.id, isNot(first));
+
+      _testNow = _testNow.add(FlashcardController.answerDebounce);
+      await tester.drag(find.byType(NaturePhoto), const Offset(-120, 0));
+      await tester.pumpAndSettle();
+      await _settleDeck(tester);
+
+      expect(controller.index, 2);
+      expect(controller.knownCount, 0);
+      final stats = await readOutsideFakeAsync(
+        tester,
+        () => harness.repository.stats('en_ar'),
+      );
+      expect(stats.totalAttempts, 2);
+      expect(stats.totalCorrect, 0);
+    });
+
+    testWidgets('a quick fling below the distance threshold still advances',
+        (tester) async {
+      final controller = await _dealt(tester, cardCount: 3);
+      await _pumpDeck(tester, controller: controller);
+
+      // 45 px of travel is below the 60 px distance threshold, but 5 px every
+      // 16 ms is ~312 px/s, over the 300 px/s release-velocity threshold.
+      // (tester.fling() reports a zero release velocity here, so the gesture is
+      // driven sample by sample instead.)
+      final gesture = await tester.startGesture(
+        tester.getCenter(find.byType(NaturePhoto)),
+      );
+      for (var i = 1; i <= 9; i++) {
+        await gesture.moveBy(
+          const Offset(5, 0),
+          timeStamp: Duration(milliseconds: 16 * i),
+        );
+        await tester.pump(const Duration(milliseconds: 16));
+      }
+      await gesture.up(timeStamp: const Duration(milliseconds: 160));
+      await tester.pumpAndSettle();
+      await _settleDeck(tester);
+
+      expect(controller.index, 1);
+    });
+
+    testWidgets('a small slow drag does not advance the deck', (tester) async {
+      final controller = await _dealt(tester, cardCount: 3);
+      await _pumpDeck(tester, controller: controller);
+
+      await tester.timedDrag(
+        find.byType(NaturePhoto),
+        const Offset(30, 0),
+        const Duration(milliseconds: 500),
+      );
+      await tester.pumpAndSettle();
+      await _settleDeck(tester);
+
+      expect(controller.index, 0);
+      expect(controller.current, isNotNull);
+    });
+  });
+
+  group('a double tap', () {
+    testWidgets('before the rebuild is refused by the deal token',
+        (tester) async {
+      final controller = await _dealt(tester, cardCount: 3);
+      await _pumpDeck(tester, controller: controller);
+      final knowIt = find.widgetWithText(FilledButton, _knowIt);
+      await tester.ensureVisible(knowIt);
+      await tester.pumpAndSettle();
+
+      await tester.tap(knowIt);
+      await tester.tap(knowIt);
+      await _settleDeck(tester);
+
+      expect(controller.index, 1);
+      expect(controller.knownCount, 1);
+      final stats = await readOutsideFakeAsync(
+        tester,
+        () => harness.repository.stats('en_ar'),
+      );
+      expect(stats.totalAttempts, 1);
+    });
+
+    testWidgets('after the rebuild is refused by the debounce window',
+        (tester) async {
+      final controller = await _dealt(tester, cardCount: 3);
+      await _pumpDeck(tester, controller: controller);
+      final knowIt = find.widgetWithText(FilledButton, _knowIt);
+      await tester.ensureVisible(knowIt);
+      await tester.pumpAndSettle();
+
+      await tester.tap(knowIt);
+      await tester.pump();
+      await tester.tap(find.widgetWithText(FilledButton, _knowIt));
+      await _settleDeck(tester);
+
+      expect(controller.index, 1);
+      expect(controller.knownCount, 1);
+      final stats = await readOutsideFakeAsync(
+        tester,
+        () => harness.repository.stats('en_ar'),
+      );
+      expect(stats.totalAttempts, 1);
+    });
+  });
+}
+
+/// A repository whose entry reads can fail a chosen number of times or be held
+/// open per pack key until the test releases them.
+class _GatedEntriesRepository extends VocabRepository {
+  _GatedEntriesRepository(Database database) : super(database: database);
+
+  int failEntries = 0;
+  final Map<String, Completer<List<VocabEntry>>> _gates =
+      <String, Completer<List<VocabEntry>>>{};
+
+  Completer<List<VocabEntry>> gate(String packKey) =>
+      _gates.putIfAbsent(packKey, Completer<List<VocabEntry>>.new);
+
+  @override
+  Future<List<VocabEntry>> entries(String packKey) {
+    if (failEntries > 0) {
+      failEntries--;
+      return Future<List<VocabEntry>>.error(StateError('entries read failed'));
+    }
+    final gate = _gates[packKey];
+    if (gate != null) return gate.future;
+    return super.entries(packKey);
+  }
 }
 
 /// The bar's selected index, read off the `NavigationBar` rather than out of the
@@ -987,16 +1264,18 @@ class _DeckApp extends StatelessWidget {
     required this.brightness,
     required this.settings,
     this.controller,
+    this.textScale = 1.0,
   });
 
   final VocabRepository repository;
   final String packKey;
   final Brightness brightness;
   final FlashcardController? controller;
+  final double textScale;
 
-  /// The theme/launcher seams `LexiLearnApp` would have installed.
-  /// `FlashcardsScreen` carries the app's overflow menu in its `AppBar`, which
-  /// reads both — see `appSeamProviders` in `test/helpers/test_env.dart`.
+  /// The theme/launcher seams `LexiLearnApp` installs above its `MaterialApp`;
+  /// this stand-in supplies them — see `appSeamProviders` in
+  /// `test/helpers/test_env.dart`.
   final AppSettingsController settings;
 
   @override
@@ -1012,8 +1291,15 @@ class _DeckApp extends StatelessWidget {
         theme: AppTheme.light(),
         darkTheme: AppTheme.dark(),
         themeMode: brightness == Brightness.dark ? ThemeMode.dark : ThemeMode.light,
-        builder: (context, child) =>
-            Directionality(textDirection: TextDirection.rtl, child: child!),
+        builder: (context, child) => Directionality(
+          textDirection: TextDirection.rtl,
+          child: MediaQuery(
+            data: MediaQuery.of(context).copyWith(
+              textScaler: TextScaler.linear(textScale),
+            ),
+            child: child!,
+          ),
+        ),
         home: FlashcardsScreen(packKey: packKey),
       ),
     );

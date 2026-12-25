@@ -23,27 +23,34 @@ const _backTooltip = 'رجوع';
 /// Mounts the landing screen with the seams its two pushed screens need.
 ///
 /// The screen itself reads no provider, but both routes it opens do: the add
-/// screen carries `AppOverflowMenu`, which reads the settings controller and
-/// the dictionary controller, and the words screen reads the repository. A
-/// stand-in that supplied only the repository would pass the landing assertions
-/// and throw the moment a card was tapped.
-Widget _host(VocabRepository repository) => MultiProvider(
-  providers: <SingleChildWidget>[
-    Provider<VocabRepository>.value(value: repository),
-    ...appSeamProviders(settings: createAppSettings(repository)),
-  ],
-  child: MaterialApp(
-    theme: AppTheme.light(),
-    darkTheme: AppTheme.dark(),
-    themeMode: ThemeMode.light,
-    // The app is right to left end to end; a stand-in that left the default
-    // LTR would put the back control on the wrong edge and make the
-    // alignment assertions below meaningless.
-    builder: (context, child) =>
-        Directionality(textDirection: TextDirection.rtl, child: child!),
-    home: const CustomDictionaryScreen(),
-  ),
-);
+/// screen reads the repository through its save path, and the words screen
+/// reads the repository too. A stand-in that supplied only the repository
+/// would pass the landing assertions and throw the moment a card was tapped.
+Widget _host(VocabRepository repository, {double textScale = 1.0}) =>
+    MultiProvider(
+      providers: <SingleChildWidget>[
+        Provider<VocabRepository>.value(value: repository),
+        ...appSeamProviders(settings: createAppSettings(repository)),
+      ],
+      child: MaterialApp(
+        theme: AppTheme.light(),
+        darkTheme: AppTheme.dark(),
+        themeMode: ThemeMode.light,
+        // The app is right to left end to end; a stand-in that left the default
+        // LTR would put the back control on the wrong edge and make the
+        // alignment assertions below meaningless.
+        builder: (context, child) => Directionality(
+          textDirection: TextDirection.rtl,
+          child: MediaQuery(
+            data: MediaQuery.of(context).copyWith(
+              textScaler: TextScaler.linear(textScale),
+            ),
+            child: child!,
+          ),
+        ),
+        home: const CustomDictionaryScreen(),
+      ),
+    );
 
 void main() {
   late TestHarness harness;
@@ -144,5 +151,44 @@ void main() {
 
     expect(find.byType(CustomDictionaryScreen), findsOneWidget);
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('the landing cards and header keep their floors and grow', (
+    tester,
+  ) async {
+    useAPhone(tester);
+    Finder header() => find
+        .ancestor(
+          of: find.text(customDictionaryTitle),
+          matching: find.byType(ConstrainedBox),
+        )
+        .first;
+
+    await tester.pumpWidget(_host(harness.repository, textScale: 1.3));
+    await settleDatabase(tester);
+    expect(tester.takeException(), isNull);
+    expect(find.byType(AppSurface), findsNWidgets(2));
+    expect(tester.getSize(header()).height, greaterThanOrEqualTo(56));
+    for (var i = 0; i < 2; i++) {
+      expect(
+        tester.getSize(find.byType(AppSurface).at(i)).height,
+        greaterThanOrEqualTo(280),
+      );
+    }
+
+    // Large enough that both the title line and the cards' text really exceed
+    // their old fixed heights: a `SizedBox(height: 56)` / fixed 280-dp card
+    // would stay put (or clip) here, while the minimum-height layout grows.
+    await tester.pumpWidget(_host(harness.repository, textScale: 2.2));
+    await settleDatabase(tester);
+
+    expect(tester.takeException(), isNull);
+    expect(tester.getSize(header()).height, greaterThan(56),
+        reason: 'the header is a minimum, not a fixed box');
+    final first = tester.getSize(find.byType(AppSurface).at(0));
+    final second = tester.getSize(find.byType(AppSurface).at(1));
+    expect(first.height, greaterThan(280));
+    expect(second.height, closeTo(first.height, 0.5),
+        reason: 'the pair still reads as a pair at any text scale');
   });
 }

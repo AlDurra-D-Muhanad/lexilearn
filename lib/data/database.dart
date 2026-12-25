@@ -1,8 +1,13 @@
 import 'package:sqflite/sqflite.dart';
 
-/// v2. Every future migration adds a branch to [_onUpgrade] and bumps this.
+/// v3. Every future migration adds a branch to [_onUpgrade] and bumps this.
 ///
-/// **v1 to v2 is the first migration this project has ever had to write, and
+/// **v3 adds the session-history index.** `SessionDao.recent(packKey: ...)`
+/// filters `quiz_sessions` by pack and orders newest first; without a
+/// `(pack_key, started_at)` index every statistics read scans the whole session
+/// history. The migration only adds the index and never rewrites rows.
+///
+/// **v1 to v2 was the first migration this project has ever had to write, and
 /// the first release that has ever had to run one.** The comment that used to
 /// sit here said there was nothing to migrate, on the grounds that nothing had
 /// shipped a schema; that stopped being true the moment a v1 `lexilearn.db`
@@ -15,7 +20,7 @@ import 'package:sqflite/sqflite.dart';
 /// v1 itself was not wrong. `favorites` is part of that v1, not a v2 - it ships
 /// in the first release, so nothing anywhere has ever opened a v1 database that
 /// lacked the table and there is no install a migration could be written for.
-const int databaseSchemaVersion = 2;
+const int databaseSchemaVersion = 3;
 
 /// Opens the app database, creating or migrating the schema as needed.
 ///
@@ -107,6 +112,12 @@ Future<void> _onCreate(Database db, int version) async {
   ''');
   batch.execute(
       'CREATE INDEX idx_sessions_started ON quiz_sessions (started_at DESC)');
+  // v3: statistics for one pack filter by pack_key and order by started_at.
+  // `id` is the tie-break in SessionDao.recent's ORDER BY, so including it
+  // lets SQLite satisfy the ordering from the index.
+  batch.execute(
+      'CREATE INDEX idx_sessions_pack_started '
+      'ON quiz_sessions (pack_key, started_at, id)');
   // Favourites: one row per saved word, scoped to the pack it was saved from.
   //
   // **No foreign key to `entries`, on the same grounds as `word_progress` above:**
@@ -171,8 +182,8 @@ Future<void> _onCreate(Database db, int version) async {
 /// A statement rather than an `IF NOT EXISTS` guard duplicated across
 /// [_onCreate] and [_onUpgrade]: the two run in mutually exclusive worlds — a
 /// database that has never existed, versus one already open at v1 — so neither
-/// needs the guard, and one definition is one thing to keep correct when v3
-/// arrives.
+/// needs the guard, and one definition is one thing to keep correct for future
+/// migrations.
 Future<void> _createSettingsTable(Database db) => db.execute('''
     CREATE TABLE settings (
       key   TEXT PRIMARY KEY,
@@ -192,5 +203,11 @@ Future<void> _onUpgrade(Database db, int from, int to) async {
   // branch after this one has to follow.
   if (from < 2) {
     await _createSettingsTable(db);
+  }
+  // v2 -> v3: session history indexed per pack.
+  if (from < 3) {
+    await db.execute(
+        'CREATE INDEX IF NOT EXISTS idx_sessions_pack_started '
+        'ON quiz_sessions (pack_key, started_at, id)');
   }
 }

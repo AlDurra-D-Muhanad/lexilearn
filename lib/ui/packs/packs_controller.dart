@@ -27,6 +27,27 @@ import 'package:share_plus/share_plus.dart';
 /// behind one named seam, and every test past it is plain `Future` work.
 typedef PickJsonFile = Future<String?> Function();
 
+/// Reads the bytes of the file the user chose, using the picker's own filter
+/// options.
+///
+/// The production implementation wraps `FilePicker.pickFiles`; the two
+/// parameters are passed through so a test can assert the picker is restricted
+/// to JSON files. Returning null means the user cancelled the picker.
+typedef PickJsonBytes = Future<List<int>?> Function({
+  required FileType type,
+  required List<String>? allowedExtensions,
+});
+
+/// Hands a written backup file to the platform's share sheet.
+///
+/// A seam for two reasons: `share_plus` has no implementation under
+/// `flutter_test`, and the export's success depends on the `ShareResult.status`,
+/// which a test must be able to choose (success, dismissed, unavailable).
+typedef ShareBackupFile = Future<ShareResult> Function(ShareParams params);
+
+/// Resolves the directory a backup is written to.
+typedef BackupDirectory = Future<Directory> Function();
+
 /// The packs list, and the three things a user can do with a file.
 ///
 /// **Every notification goes through [_notifyIfAlive]**, for the same reason
@@ -44,13 +65,23 @@ class PacksController extends ChangeNotifier {
   PacksController({
     required this._repository,
     PickJsonFile? pickJsonFile,
-  }) : _pick = pickJsonFile ?? _pickFromDevice;
+    PickJsonBytes? pickJsonBytes,
+    ShareBackupFile? shareBackup,
+    BackupDirectory? backupDirectory,
+  })  : _pick = pickJsonFile ??
+            (() => _pickAndDecode(pickJsonBytes ?? _pickBytesFromDevice)),
+        _share = shareBackup ??
+            ((params) => SharePlus.instance.share(params)),
+        _backupDirectory = backupDirectory ?? getApplicationDocumentsDirectory;
 
   final VocabRepository _repository;
   final PickJsonFile _pick;
+  final ShareBackupFile _share;
+  final BackupDirectory _backupDirectory;
 
   List<PackSummary> _packs = const <PackSummary>[];
   bool _isBusy = false;
+  bool _hasLoaded = false;
   Object? _error;
   String? _message;
 
@@ -62,6 +93,14 @@ class PacksController extends ChangeNotifier {
   /// `PackDao.listPacks`'s own order, passed straight through rather than
   /// re-sorted here, so there is exactly one ordering rule in the app.
   List<PackSummary> get packs => _packs;
+
+  /// Whether [packs] has answered at least once.
+  ///
+  /// Kept apart from `packs.isNotEmpty`: an empty list is a real answer ("this
+  /// device has no packs"), while an empty list before the first answer is an
+  /// unknown. A screen that clears its active pack key on the second state would
+  /// blank the shell for one frame on every visit.
+  bool get hasLoaded => _hasLoaded;
 
   /// True while a pick, a write or a share sheet is in flight.
   ///
@@ -94,6 +133,10 @@ class PacksController extends ChangeNotifier {
   Future<void> load() async {
     try {
       _packs = await _repository.packs();
+      _hasLoaded = true;
+      // A successful read is also the end of the last read's failure: leaving
+      // the stale error on screen would make a working list look broken.
+      _error = null;
       _notifyIfAlive();
     } on Object catch (error) {
       _error = 'تعذّر قراءة قائمة الحزم. ($error)';
@@ -114,9 +157,9 @@ class PacksController extends ChangeNotifier {
         return;
       }
       final pack = await _repository.importPack(json);
+      await _reloadPacks();
       _message = 'تم استيراد «${pack.title}» — ${pack.entryCount} كلمة.';
     });
-    await load();
   }
 
   /// Picks a file and restores it as a **backup**: packs, progress and sessions.
@@ -161,8 +204,8 @@ class PacksController extends ChangeNotifier {
         return;
       }
       final count = await _repository.importBackupJson(json);
+      await _reloadPacks();
       _message = 'تمت الاستعادة — $count حزمة.';
-      await load();
     });
   }
 
@@ -181,8 +224,8 @@ class PacksController extends ChangeNotifier {
   /// deliberate.
   Future<int?> restoreBackup(String jsonText) => _guard(() async {
         final count = await _repository.importBackupJson(jsonText);
+        await _reloadPacks();
         _message = 'تمت الاستعادة — $count حزمة.';
-        await load();
         return count;
       });
 
@@ -195,49 +238,103 @@ class PacksController extends ChangeNotifier {
   Future<void> deletePack(String packKey) async {
     await _guard(() async {
       await _repository.deletePack(packKey);
+      await _reloadPacks();
       _message = 'تم حذف الحزمة.';
     });
-    await load();
   }
 
-  /// Writes the whole backup into the app's documents directory and hands it to
-  /// the system share sheet, which is how it reaches Drive, Dropbox or a cable.
+  /// Writes the whole backup to **one** fixed file in the app's documents
+  /// directory and hands it to the system share sheet, which is how it reaches
+  /// Drive, Dropbox or a cable.
   ///
   /// Returns the path it wrote, or null if it got no further.
   ///
-  /// **Two platform seams live here and neither is reachable in a test:**
-  /// `path_provider` has no implementation under `flutter_test` and `share_plus`
-  /// needs a platform view. So what a test can pin is the behaviour that *is*
-  /// reachable — the controller stays alive, `isBusy` returns to false, and the
-  /// user gets a sentence rather than a stack trace — and the JSON that would
-  /// have been written is pinned directly against
-  /// `VocabRepository.exportBackupJson` in `test/data/vocab_repository_test.dart`
-  /// rather than through a file this platform cannot create.
-  Future<String?> exportBackup() => _guard(
+  /// **One file, overwritten on every export.** The previous implementation put
+  /// a UTC timestamp in the filename, so every export left another permanent
+  /// file behind and nothing ever removed it. The fixed name is the single live
+  /// copy; old timestamped files from earlier versions are deleted before the
+  /// new file is written. Writing goes through a `.tmp` sibling so a failed
+  /// write cannot truncate the previous backup, and the temp file is removed on
+  /// failure or renamed into place on success.
+  ///
+  /// **Success means the share sheet reported success.** A dismissed share sheet
+  /// is a cancellation, not a delivered backup, and `unavailable` means the
+  /// platform could not report a completed share. Both return null, keep a
+  /// sentence in [error] rather than a false success in [message], and a write
+  /// or share failure does the same.
+  ///
+  /// **The platform seams are injectable** (`backupDirectory`, `shareBackup`):
+  /// `path_provider` and `share_plus` have no implementation under
+  /// `flutter_test`, so tests use a temp directory and a chosen share result.
+  Future<String?> exportBackup() => _guard<String?>(
         () async {
           final json = await _repository.exportBackupJson();
-          final directory = await getApplicationDocumentsDirectory();
-          // Wall clock on purpose, and the only place this app uses one: a
-          // filename is not data, it is never read back, and injecting a clock
-          // for it would mean pinning a string that no assertion can depend on.
-          final stamp =
-              DateTime.now().toUtc().toIso8601String().replaceAll(':', '-');
-          final file =
-              File(p.join(directory.path, 'lexilearn-backup-$stamp.json'));
-          await file.writeAsString(json, encoding: utf8);
-          await SharePlus.instance.share(
-            ShareParams(
-              files: <XFile>[XFile(file.path, mimeType: 'application/json')],
-              text: 'نسخة احتياطية من LexiLearn',
-            ),
-          );
-          _message = 'تم إنشاء النسخة الاحتياطية ${p.basename(file.path)}.';
-          return file.path;
+          final directory = await _backupDirectory();
+          await directory.create(recursive: true);
+          await _removeStaleBackups(directory);
+          final file = File(p.join(directory.path, _backupFileName));
+          final temp = File('${file.path}.tmp');
+          try {
+            await temp.writeAsString(json, encoding: utf8, flush: true);
+            if (await file.exists()) await file.delete();
+            await temp.rename(file.path);
+          } on Object {
+            try {
+              if (await temp.exists()) await temp.delete();
+            } on Object {
+              // Best effort: the original write/rename failure is what matters.
+            }
+            rethrow;
+          }
+          final ShareResult result;
+          try {
+            result = await _share(
+              ShareParams(
+                files: <XFile>[XFile(file.path, mimeType: 'application/json')],
+                text: 'نسخة احتياطية من LexiLearn',
+              ),
+            );
+          } on Object {
+            // The share sheet failed after the file was written; do not leave a
+            // copy the user never received behind.
+            await _deleteQuietly(file);
+            rethrow;
+          }
+          switch (result.status) {
+            case ShareResultStatus.success:
+              _message = 'تم إنشاء النسخة الاحتياطية ${p.basename(file.path)}.';
+              return file.path;
+            case ShareResultStatus.dismissed:
+              // The user backed out of the share sheet, so the export never
+              // reached them. Remove the unreachable copy and report the
+              // cancellation, not a success.
+              await _deleteQuietly(file);
+              _error = _shareCancelled;
+              return null;
+            case ShareResultStatus.unavailable:
+              await _deleteQuietly(file);
+              _error = _exportDeviceFailure;
+              return null;
+          }
         },
-        // The export's two failures are about the *device*, not about a file
-        // the user chose, so they get their own sentence.
-        deviceFailure: 'تعذّر إنشاء النسخة الاحتياطية على هذا الجهاز.',
+        // The export's failures are about the *device*, not about a file the
+        // user chose, so they get their own sentence.
+        deviceFailure: _exportDeviceFailure,
       );
+
+  /// Re-reads the pack list as the last step of a mutation, **inside** the
+  /// guard that owns the mutation.
+  ///
+  /// Calling the public [load] after the guard was the old shape. That method
+  /// catches its own failure and clears `_message` only through `_guard`, so a
+  /// failed reload could leave the mutation's success sentence next to a list
+  /// error — or, for a failed import/delete, leave the old error replaced by a
+  /// stale success. Keeping the read in one guarded action gives both outcomes
+  /// one owner.
+  Future<void> _reloadPacks() async {
+    _packs = await _repository.packs();
+    _hasLoaded = true;
+  }
 
   /// Runs one action with the busy flag and the error capture every public
   /// method here shares.
@@ -258,15 +355,22 @@ class PacksController extends ChangeNotifier {
       _error = error.message;
       return null;
     } on FileSystemException {
-      _error = _cannotReadFile;
+      // A chosen file that cannot be read is a file problem; an export's write
+      // failure is a device problem and passes its own sentence.
+      _error = deviceFailure ?? _cannotReadFile;
       return null;
     } on MissingPluginException {
-      // `path_provider` or `share_plus` on a platform that has no implementation
-      // for them. A real phone always has one; a test or an unsupported desktop
-      // does not, and neither is a reason to crash the destination.
+      // `path_provider`, `share_plus` or `file_picker` on a platform that has
+      // no implementation for them. A real phone always has one; a test or an
+      // unsupported desktop does not, and neither is a reason to crash the
+      // destination.
       _error = deviceFailure ?? _unavailableHere;
       return null;
-    } on Object {
+    } on Exception {
+      // An expected platform/repository exception. `Error`s (a null
+      // dereference, a bad cast, a failed assertion) are deliberately **not**
+      // caught here: swallowing them would turn programming bugs into a
+      // vague "something went wrong" and hide them from tests.
       _error = deviceFailure ?? _unexpected;
       return null;
     } finally {
@@ -275,17 +379,77 @@ class PacksController extends ChangeNotifier {
     }
   }
 
+  static const String _backupFileName = 'lexilearn-backup.json';
   static const String _nothingChosen = 'لم تختر ملفاً.';
   static const String _cannotReadFile = 'تعذّر قراءة الملف.';
   static const String _unavailableHere = 'هذه الميزة غير متاحة على هذا الجهاز.';
   static const String _unexpected = 'حدث خطأ غير متوقع.';
+  static const String _shareCancelled = 'تم إلغاء مشاركة النسخة الاحتياطية.';
+  static const String _exportDeviceFailure =
+      'تعذّر إنشاء النسخة الاحتياطية على هذا الجهاز.';
 
   void _clear() {
     _error = null;
     _message = null;
   }
 
-  /// Opens the system document picker and reads the chosen file as UTF-8.
+  /// Deletes [file] if it exists, ignoring a filesystem failure.
+  ///
+  /// Used on the cancellation/failure paths where the export was not
+  /// delivered: the cleanup is best effort and must never replace the real
+  /// reason the export did not happen.
+  Future<void> _deleteQuietly(File file) async {
+    try {
+      if (await file.exists()) await file.delete();
+    } on FileSystemException {
+      // Best effort.
+    }
+  }
+
+  /// Deletes timestamped backups left by earlier versions of the app.
+  ///
+  /// Cleanup is best-effort: a stale file that cannot be removed must not stop
+  /// the new backup from being written. Only files with the old backup prefix
+  /// and a backup/temp suffix are touched, never any other document.
+  Future<void> _removeStaleBackups(Directory directory) async {
+    try {
+      await for (final entity in directory.list(followLinks: false)) {
+        if (entity is! File) continue;
+        final name = p.basename(entity.path);
+        final isLegacy = name.startsWith('lexilearn-backup-') &&
+            (name.endsWith('.json') || name.endsWith('.tmp'));
+        final isStaleTemp = name == '$_backupFileName.tmp';
+        if (!isLegacy && !isStaleTemp) continue;
+        try {
+          await entity.delete();
+        } on FileSystemException {
+          // Best effort; the next export tries again.
+        }
+      }
+    } on FileSystemException {
+      // Best effort; do not fail the export over cleanup.
+    }
+  }
+
+  /// Picks a file and reads it as strict UTF-8.
+  static Future<String?> _pickAndDecode(PickJsonBytes pickBytes) async {
+    final bytes = await pickBytes(
+      type: FileType.custom,
+      allowedExtensions: const <String>['json'],
+    );
+    if (bytes == null) return null;
+    try {
+      return utf8.decode(bytes);
+    } on FormatException {
+      throw const PackDecodeException(
+        'This file is not valid UTF-8 text. Choose a JSON file saved with '
+        'UTF-8 encoding.',
+      );
+    }
+  }
+
+  /// Opens the system document picker, filtered to `.json`, and reads the chosen
+  /// file's bytes.
   ///
   /// **The plan's version of this does not compile against
   /// `file_picker 13.1.0`.** It was written for `file_picker 5`, where
@@ -302,10 +466,16 @@ class PacksController extends ChangeNotifier {
   ///
   /// Reading the bytes rather than opening `path` is also the behaviour that
   /// works for a content-URI pick, which has no filesystem path to open.
-  static Future<String?> _pickFromDevice() async {
-    final picked = await FilePicker.pickFiles(type: FileType.any);
+  static Future<List<int>?> _pickBytesFromDevice({
+    required FileType type,
+    required List<String>? allowedExtensions,
+  }) async {
+    final picked = await FilePicker.pickFiles(
+      type: type,
+      allowedExtensions: allowedExtensions,
+    );
     if (picked.isEmpty) return null;
-    return utf8.decode(await picked.single.readAsBytes());
+    return picked.first.readAsBytes();
   }
 
   void _notifyIfAlive() {

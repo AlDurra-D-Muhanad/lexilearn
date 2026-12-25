@@ -81,6 +81,23 @@ class AppTheme {
     return ThemeData(
       colorScheme: scheme,
       useMaterial3: true,
+      // **The ripple, not Material 3's default `InkSparkle`.** On Android
+      // M3 defaults to `InkSparkle`, a shader-driven sparkle that blooms from
+      // the touch point rather than filling the control — on this app's pill
+      // and card buttons it read as a distorted blob that never covered the
+      // box (the user's report: «اغلب الازرار عند الضغط عليها تظهر الضغطة بشكل
+      // مشوه و لا تملأ المربع بشكل صحيح»). `InkRipple` grows to the control's
+      // own shape, and every button family here already clips ink to its
+      // shape. One theme value fixes every Material button and every InkWell.
+      splashFactory: InkRipple.splashFactory,
+      // The raw `InkWell`s (cards and tiles) take their pressed wash from the
+      // theme rather than the neutral grey Material defaults. The accent ink
+      // is the brand's own press colour in dark mode; in light mode it is the
+      // body ink, because gold is never ink on a light surface.
+      splashColor: AppColors.accentInk(isDark)
+          .withValues(alpha: isDark ? 0.20 : 0.08),
+      highlightColor: AppColors.accentInk(isDark)
+          .withValues(alpha: isDark ? 0.12 : 0.05),
       // The one role `ColorScheme` has no field for and this app needs: what a
       // *right* answer looks like. Installed here rather than in `light()` /
       // `dark()` so it is derived from the scheme it is mounted with — including
@@ -213,15 +230,20 @@ class AppTheme {
           }
           return IconThemeData(color: secondary);
         }),
-        // **The label, per state.** The selected label is gold on the bar's
-        // navy — the reference draws exactly that — and the gold measures
-        // **8.30 : 1** on `#06142C`, so it is legible as text there.
+        // **The label, per state.**
+        //
+        // The dark bar carries the reference's gold label: the gold measures
+        // **8.30 : 1** on `#06142C`, so it is legible as text there. The light
+        // bar is `surfaceLight` (white), where the same gold is only 1.95 : 1;
+        // the selected label therefore takes `accentInk` — the gold in dark
+        // mode, the body ink in light mode — the same rule the selected icon
+        // and the rest of the app already follow.
         labelTextStyle: WidgetStateProperty.resolveWith<TextStyle>((states) {
           final selected = states.contains(WidgetState.selected);
           return TextStyle(
             fontFamily: 'Tajawal',
             fontSize: 12,
-            color: selected ? AppColors.gold : secondary,
+            color: selected ? AppColors.accentInk(isDark) : secondary,
           );
         }),
       ),
@@ -272,7 +294,17 @@ class AppTheme {
         style: const ButtonStyle(elevation: WidgetStatePropertyAll<double>(0.0)),
       ),
       outlinedButtonTheme: OutlinedButtonThemeData(
-        style: const ButtonStyle(elevation: WidgetStatePropertyAll<double>(0.0)),
+        // M3's default foreground for an outlined button is `colorScheme.primary`
+        // — the brand gold. That is a fill colour, not ink: on the light page it
+        // measures 1.95 : 1. Every outlined label takes `accentInk` instead; the
+        // screens that need the error colour or their own border (the reset
+        // button, the flashcard answer) override it locally.
+        style: ButtonStyle(
+          elevation: const WidgetStatePropertyAll<double>(0.0),
+          foregroundColor: WidgetStatePropertyAll<Color>(
+            AppColors.accentInk(isDark),
+          ),
+        ),
       ),
       chipTheme: ChipThemeData(
         shape: const StadiumBorder(),

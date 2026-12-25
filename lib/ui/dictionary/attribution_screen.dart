@@ -71,7 +71,7 @@ class AttributionScreen extends StatelessWidget {
                     textDirection: TextDirection.ltr,
                     style: theme.textTheme.titleLarge
                         ?.merge(AppText.latinDisplay)
-                        .copyWith(color: theme.colorScheme.primary),
+                        .copyWith(color: AppColors.accentInk(isDark)),
                   ),
                   const SizedBox(height: AppSpacing.xs),
                   Text(

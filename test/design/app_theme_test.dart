@@ -101,13 +101,49 @@ void main() {
       // is 1.95 : 1 against the page.
       expect(bar.iconTheme?.resolve(selected)?.color,
           AppColors.accentInk(isDark));
-      expect(bar.labelTextStyle?.resolve(selected)?.color, AppColors.gold);
+      expect(bar.labelTextStyle?.resolve(selected)?.color,
+          AppColors.accentInk(isDark));
       expect(bar.labelTextStyle?.resolve(unselected)?.color,
           isNot(AppColors.gold));
+
+      // **The selected label is legible on the bar that is actually behind it.**
+      // In dark mode that is the navy with the gold label (8.30 : 1). In light
+      // mode the bar is the white surface, where the gold label was 1.95 : 1,
+      // so the label takes the body ink instead.
+      final barBackground =
+          isDark ? AppColors.bottomBarDark : AppColors.surfaceLight;
+      expect(
+        contrastRatio(
+          bar.labelTextStyle!.resolve(selected)!.color!,
+          barBackground,
+        ),
+        greaterThanOrEqualTo(4.5),
+        reason: 'the selected nav label on its bar in ${theme.brightness}',
+      );
     }
     // The bar's own colour, measured off the reference: `#06142C`.
     expect(AppTheme.dark().navigationBarTheme.backgroundColor,
         AppColors.bottomBarDark);
+  });
+
+  test('press feedback ripples to the control shape instead of sparkling', () {
+    // The user's report: «اغلب الازرار عند الضغط عليها تظهر الضغطة بشكل مشوه و
+    // لا تملأ المربع بشكل صحيح». Material 3's default `InkSparkle` blooms a
+    // shader blob from the touch point; `InkRipple` grows to the control's own
+    // shape, and the wash it paints is the brand's accent rather than the
+    // neutral grey Material default.
+    for (final theme in <ThemeData>[AppTheme.light(), AppTheme.dark()]) {
+      final isDark = theme.brightness == Brightness.dark;
+      expect(theme.splashFactory, InkRipple.splashFactory);
+      expect(
+        theme.splashColor,
+        AppColors.accentInk(isDark).withValues(alpha: isDark ? 0.20 : 0.08),
+      );
+      expect(
+        theme.highlightColor,
+        AppColors.accentInk(isDark).withValues(alpha: isDark ? 0.12 : 0.05),
+      );
+    }
   });
 
   test('text roles are inked with the brand text colour, not a derived one', () {
@@ -227,6 +263,22 @@ void main() {
       // about a chip at all.
       expect(theme.chipTheme.elevation, 0.0);
       expect(theme.chipTheme.pressElevation, 0.0);
+    }
+  });
+
+  test('outlined buttons ink the label with accentInk, never raw gold on light',
+      () {
+    // M3's OutlinedButton defaults to `colorScheme.primary` for its label; the
+    // theme's primary is the brand gold, which is 1.95 : 1 on the light page.
+    // The theme pins every default outlined label to the accent ink instead.
+    for (final theme in <ThemeData>[AppTheme.light(), AppTheme.dark()]) {
+      final isDark = theme.brightness == Brightness.dark;
+      final fg = theme.outlinedButtonTheme.style?.foregroundColor
+          ?.resolve(const <WidgetState>{});
+      expect(fg, AppColors.accentInk(isDark));
+      final surface =
+          isDark ? AppColors.surfaceDark : AppColors.surfaceLight;
+      expect(contrastRatio(fg!, surface), greaterThanOrEqualTo(4.5));
     }
   });
 

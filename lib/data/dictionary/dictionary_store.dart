@@ -19,6 +19,17 @@ class DictionaryStore {
 
   final DatabaseExecutor _executor;
 
+  /// Closes the database this store reads, when it holds a [Database].
+  ///
+  /// The app opens the dictionary as a read-only [Database]; [DictionaryEngine]
+  /// owns that handle and closes it through here. A store built over a
+  /// [Transaction] or a narrow test executor has no handle of its own to close,
+  /// and the call is a no-op.
+  Future<void> close() async {
+    final executor = _executor;
+    if (executor is Database) await executor.close();
+  }
+
   /// Runs [query] and returns its rows. Exposed so the schema test can read
   /// `sqlite_master` and `PRAGMA table_info` through exactly the same path the
   /// engine uses, rather than through a second connection.
@@ -52,19 +63,23 @@ class DictionaryStore {
   /// suffix rules plus 15 prefixes.
   Future<List<DictionaryEntry>> entriesForNorms(Iterable<String> norms) async {
     final wanted = <String>[];
+    final seen = <String>{};
     for (final norm in norms) {
-      if (norm.isEmpty || wanted.contains(norm)) continue;
+      if (norm.isEmpty || !seen.add(norm)) continue;
       wanted.add(norm);
     }
     if (wanted.isEmpty) return const <DictionaryEntry>[];
-    final rows = await query(
-      'SELECT id, word, norm, ipa, has_ar FROM entries '
-      'WHERE norm IN (${_placeholders(wanted.length)})',
-      wanted,
-    );
-    final byNorm = <String, DictionaryEntry>{
-      for (final row in rows) row['norm']! as String: _entry(row),
-    };
+    final byNorm = <String, DictionaryEntry>{};
+    for (final chunk in _chunks(wanted)) {
+      final rows = await query(
+        'SELECT id, word, norm, ipa, has_ar FROM entries '
+        'WHERE norm IN (${_placeholders(chunk.length)})',
+        chunk,
+      );
+      for (final row in rows) {
+        byNorm[row['norm']! as String] = _entry(row);
+      }
+    }
     return wanted
         .map((norm) => byNorm[norm])
         .whereType<DictionaryEntry>()
@@ -103,11 +118,17 @@ class DictionaryStore {
     final heads = await entriesForNorms(norms);
     if (heads.isEmpty) return const <DictionaryEntry>[];
     final ids = heads.map((entry) => entry.id).toList(growable: false);
-    final senseRows = await query(
-      'SELECT id, entry_id, pos, ar, norm_ar, en FROM senses '
-      'WHERE entry_id IN (${_placeholders(ids.length)}) ORDER BY id',
-      ids,
-    );
+    final senseRows = <Map<String, Object?>>[];
+    for (final chunk in _chunks(ids)) {
+      senseRows.addAll(await query(
+        'SELECT id, entry_id, pos, ar, norm_ar, en FROM senses '
+        'WHERE entry_id IN (${_placeholders(chunk.length)}) ORDER BY id',
+        chunk,
+      ));
+    }
+    // One `ORDER BY id` per chunk is not a global order; sort the joined rows
+    // so the senses still arrive in the same order a single query returned.
+    senseRows.sort((a, b) => (a['id']! as int).compareTo(b['id']! as int));
     final examples = withExamples
         ? await _examplesForSenses(
             senseRows.map((row) => row['id']! as int).toList(growable: false))
@@ -266,15 +287,14 @@ class DictionaryStore {
   ///
   /// One row per headword: several senses of the same word can normalise to the
   /// same key, and a list that showed `school` three times is a list nobody
-  /// reads. `MIN()` on every selected column is what makes the surviving row
-  /// deterministic rather than whatever SQLite happened to visit - SQLite's
-  /// documented rule is that a bare column in an aggregate query takes the value
-  /// from the row that matched the single `min()`/`max()`, so using `min()`
-  /// everywhere makes that row well defined.
+  /// reads. **One matching sense row is chosen per headword** - the one with the
+  /// smallest id - and every sense column (`pos`, `ar`, `en`) is read from that
+  /// row, so the Arabic shown and the part of speech shown describe the same
+  /// sense rather than whichever columns happened to sort first.
   Future<List<ArabicSenseHit>> searchArabic(String key, {int limit = 20}) async {
     if (key.isEmpty || limit <= 0) return const <ArabicSenseHit>[];
     final exact = await _arabicQuery(
-      'WHERE s.norm_ar = ?',
+      '{a}.norm_ar = ?',
       <Object?>[key],
       limit,
     );
@@ -286,7 +306,7 @@ class DictionaryStore {
     // limit the caller set. The limit is a promise about the size of the
     // answer, and a promise that is sometimes exceeded is not a promise.
     final prefixed = await _arabicQuery(
-      'WHERE s.norm_ar >= ? AND s.norm_ar < ? AND s.norm_ar <> ?',
+      '{a}.norm_ar >= ? AND {a}.norm_ar < ? AND {a}.norm_ar <> ?',
       <Object?>[key, '$key\uFFFF', key],
       limit - exact.length,
     );
@@ -501,12 +521,16 @@ class DictionaryStore {
   /// Headwords by row id, with their senses and no examples.
   Future<List<DictionaryEntry>> entriesByIds(List<int> ids) async {
     if (ids.isEmpty) return const <DictionaryEntry>[];
-    final rows = await query(
-      'SELECT id, word, norm, ipa, has_ar FROM entries '
-      'WHERE id IN (${_placeholders(ids.length)}) ORDER BY id',
-      ids,
-    );
+    final rows = <Map<String, Object?>>[];
+    for (final chunk in _chunks(ids)) {
+      rows.addAll(await query(
+        'SELECT id, word, norm, ipa, has_ar FROM entries '
+        'WHERE id IN (${_placeholders(chunk.length)}) ORDER BY id',
+        chunk,
+      ));
+    }
     if (rows.isEmpty) return const <DictionaryEntry>[];
+    rows.sort((a, b) => (a['id']! as int).compareTo(b['id']! as int));
     return entriesByNormsWithSenses(
       rows.map((row) => row['norm']! as String).toList(growable: false),
     );
@@ -570,16 +594,53 @@ class DictionaryStore {
   /// asserted in `test/data/dictionary/word_of_the_day_curation_test.dart` so
   /// a change to the rule is a red test rather than a card that starts showing
   /// phrases again.
+  ///
+  /// **Precomputed once per store, because the dictionary never changes.**
+  /// Running the predicate over all 31,600 rows and sorting all 18,913 matches
+  /// on every card read made the word of the day the most expensive query on
+  /// the screen. The matching heads are read once and the salted orderings are
+  /// cached per salt; a call then hydrates only the entries it returns.
   Future<List<DictionaryEntry>> wordOfTheDayEntries({
     int limit = 0,
     int salt = 0,
-  }) =>
-      _headsWhere(_wordOfTheDayPredicate('e'), limit: limit, salt: salt);
+  }) async {
+    var heads = _wordOfTheDayHeads;
+    if (heads == null) {
+      final rows = await query(
+        'SELECT e.id, e.word, e.norm, e.ipa, e.has_ar FROM entries e '
+        'WHERE ${_wordOfTheDayPredicate('e')}',
+      );
+      heads = rows.map(_entry).toList(growable: false);
+      _wordOfTheDayHeads = heads;
+    }
+    var ordered = _wordOfTheDayOrders[salt];
+    if (ordered == null) {
+      ordered = List<DictionaryEntry>.of(heads)
+        ..sort((a, b) {
+          final byHash = _poolHash(a.id, salt).compareTo(_poolHash(b.id, salt));
+          if (byHash != 0) return byHash;
+          return a.id.compareTo(b.id);
+        });
+      _wordOfTheDayOrders[salt] = ordered;
+    }
+    final selected = limit > 0 && limit < ordered.length
+        ? ordered.sublist(0, limit)
+        : ordered;
+    return _hydrateHeads(selected);
+  }
 
-  /// The one query behind [studyableEntries] and [wordOfTheDayEntries].
+  /// The curated headwords, read once; see [wordOfTheDayEntries].
+  List<DictionaryEntry>? _wordOfTheDayHeads;
+
+  /// The curated headwords in each salt's hash order, cached by salt.
+  final Map<int, List<DictionaryEntry>> _wordOfTheDayOrders =
+      <int, List<DictionaryEntry>>{};
+
+  /// The one query behind [studyableEntries].
   ///
-  /// **Extracted so the two cannot drift apart in their ordering or in the way
-  /// senses are loaded.** The only difference between them is the predicate.
+  /// **Extracted so the study and word-of-the-day lists cannot drift apart in
+  /// their ordering or in the way senses are loaded.** The two predicates are
+  /// separate; the salted hash and hydration are shared.
   Future<List<DictionaryEntry>> _headsWhere(
     String predicate, {
     int limit = 0,
@@ -592,13 +653,24 @@ class DictionaryStore {
       '${limit > 0 ? 'LIMIT $limit' : ''}',
     );
     if (rows.isEmpty) return const <DictionaryEntry>[];
-    final heads = rows.map(_entry).toList();
+    return _hydrateHeads(rows.map(_entry).toList(growable: false));
+  }
+
+  /// Loads the senses of [heads], in their id order, in chunks.
+  Future<List<DictionaryEntry>> _hydrateHeads(
+    List<DictionaryEntry> heads,
+  ) async {
+    if (heads.isEmpty) return const <DictionaryEntry>[];
     final ids = heads.map((entry) => entry.id).toList(growable: false);
-    final senseRows = await query(
-      'SELECT id, entry_id, pos, ar, norm_ar, en FROM senses '
-      'WHERE entry_id IN (${_placeholders(ids.length)}) ORDER BY id',
-      ids,
-    );
+    final senseRows = <Map<String, Object?>>[];
+    for (final chunk in _chunks(ids)) {
+      senseRows.addAll(await query(
+        'SELECT id, entry_id, pos, ar, norm_ar, en FROM senses '
+        'WHERE entry_id IN (${_placeholders(chunk.length)}) ORDER BY id',
+        chunk,
+      ));
+    }
+    senseRows.sort((a, b) => (a['id']! as int).compareTo(b['id']! as int));
     final byEntry = <int, List<DictionarySense>>{};
     for (final row in senseRows) {
       byEntry
@@ -612,7 +684,8 @@ class DictionaryStore {
           ));
     }
     return heads
-        .map((head) => head.withSenses(byEntry[head.id] ?? const <DictionarySense>[]))
+        .map((head) =>
+            head.withSenses(byEntry[head.id] ?? const <DictionarySense>[]))
         .toList(growable: false);
   }
 
@@ -749,11 +822,15 @@ class DictionaryStore {
 
   Future<Map<int, List<String>>> _examplesForSenses(List<int> senseIds) async {
     if (senseIds.isEmpty) return const <int, List<String>>{};
-    final rows = await query(
-      'SELECT sense_id, text FROM examples '
-      'WHERE sense_id IN (${_placeholders(senseIds.length)}) ORDER BY id',
-      senseIds,
-    );
+    final rows = <Map<String, Object?>>[];
+    for (final chunk in _chunks(senseIds)) {
+      rows.addAll(await query(
+        'SELECT id, sense_id, text FROM examples '
+        'WHERE sense_id IN (${_placeholders(chunk.length)}) ORDER BY id',
+        chunk,
+      ));
+    }
+    rows.sort((a, b) => (a['id']! as int).compareTo(b['id']! as int));
     final bySense = <int, List<String>>{};
     for (final row in rows) {
       bySense
@@ -763,18 +840,28 @@ class DictionaryStore {
     return bySense;
   }
 
+  /// Runs the Arabic-sense predicate (with `{a}` standing for the sense row's
+  /// alias) over one consistent sense row per headword.
+  ///
+  /// Selecting `MIN` of each sense column separately could combine the Arabic of
+  /// one sense with the part of speech of another; the matching sense with the
+  /// smallest id is chosen first and every sense column is read from that row.
   Future<List<ArabicSenseHit>> _arabicQuery(
-    String where,
+    String predicate,
     List<Object?> arguments,
     int limit,
   ) async {
+    final outer = predicate.replaceAll('{a}', 's');
+    final inner = predicate.replaceAll('{a}', 's2');
     final rows = await query(
-      'SELECT MIN(e.id) AS id, MIN(e.word) AS word, MIN(e.norm) AS norm, '
-      'MIN(e.ipa) AS ipa, MIN(e.has_ar) AS has_ar, '
-      'MIN(s.pos) AS pos, MIN(s.ar) AS ar, MIN(s.en) AS en '
+      'SELECT e.id AS id, e.word AS word, e.norm AS norm, e.ipa AS ipa, '
+      'e.has_ar AS has_ar, s.pos AS pos, s.ar AS ar, s.en AS en '
       'FROM senses s JOIN entries e ON e.id = s.entry_id '
-      '$where GROUP BY e.id ORDER BY word LIMIT ?',
-      <Object?>[...arguments, limit],
+      'WHERE $outer AND s.id = ('
+      'SELECT MIN(s2.id) FROM senses s2 '
+      'WHERE s2.entry_id = e.id AND $inner) '
+      'GROUP BY e.id ORDER BY e.word LIMIT ?',
+      <Object?>[...arguments, ...arguments, limit],
     );
     return <ArabicSenseHit>[
       for (final row in rows)
@@ -805,6 +892,29 @@ class DictionaryStore {
 /// interpolated into the SQL, so no caller can inject anything through a list
 /// length.
 String _placeholders(int count) => List<String>.filled(count, '?').join(', ');
+
+/// How many ids or norms one `IN (...)` list may carry.
+///
+/// **A chunking bound, not a preference.** SQLite's placeholder limit is 999 on
+/// older Android builds and 32,766 in the desktop library the tests link
+/// against; the dictionary's own batches (every sense's examples) exceed even
+/// that. Each chunk is queried separately and the rows are joined in Dart.
+const int _inChunkSize = 500;
+
+/// Splits [items] into chunks of at most [_inChunkSize] elements.
+Iterable<List<T>> _chunks<T>(List<T> items) sync* {
+  for (var start = 0; start < items.length; start += _inChunkSize) {
+    final end = start + _inChunkSize;
+    yield items.sublist(start, end < items.length ? end : items.length);
+  }
+}
+
+/// The hash position of [id] in a pool ordered with [salt].
+///
+/// The same arithmetic the study query used in SQL:
+/// `((id + salt) * 2654435761) % 1000003`, kept in Dart for the cached
+/// word-of-the-day ordering.
+int _poolHash(int id, int salt) => ((id + salt) * 2654435761) % 1000003;
 
 /// How many rows the prefix band's range scan may read before it is cut.
 ///

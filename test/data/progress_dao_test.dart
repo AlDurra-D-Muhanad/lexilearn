@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:lexilearn/data/database.dart';
 import 'package:lexilearn/data/progress_dao.dart';
@@ -77,6 +79,21 @@ void main() {
     final stored = (await progress.get(packKey: 'p', entryId: 'a'))!;
     expect(stored.attempts, 20);
     expect(stored.correct, 10);
+  });
+
+  test('record uses syntax older SQLite understands, not UPSERT', () async {
+    // Android 8 and 9 ship a system SQLite older than 3.24, which has no
+    // `ON CONFLICT ... DO UPDATE`. The test reads the source instead of
+    // relying on the modern SQLite in the FFI test runner, which would parse
+    // the unsupported syntax and let the regression through.
+    final source = await File('lib/data/progress_dao.dart').readAsString();
+    final code = source
+        .split('\n')
+        .where((line) => !line.trimLeft().startsWith('//'))
+        .join('\n');
+    expect(code, contains('ConflictAlgorithm.ignore'));
+    expect(code, isNot(contains('ON CONFLICT')));
+    expect(code, isNot(contains('DO UPDATE')));
   });
 
   test('sessions are stored newest first and limited', () async {

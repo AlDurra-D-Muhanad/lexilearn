@@ -78,14 +78,31 @@ const String myFavouritesEntryPrefix = 'myfav:';
 /// favourite is `myfav:dictionary_en_ar:dict:abandon` — the dictionary's own
 /// namespaced id, kept whole, so the origin is readable in both.
 ///
-/// The composition is **not** reversible by splitting on a colon, and it is not
-/// meant to be: the dictionary's entry id carries a colon of its own, and an
-/// imported pack's key is whatever its file said. The repository therefore
-/// never parses this id back — it **recomputes** it from the favourites table,
-/// which is the only place the answer can be got right. See
-/// `VocabRepository.myFavourites`.
+/// **The join is unambiguous when a pack key itself contains a colon.** The
+/// source entry id is allowed to contain colons (the dictionary's `dict:` ids
+/// do, and a hand-written pack may too), so splitting on the first colon works
+/// only while the pack key has none. A pack key that contains `:` or `%` is
+/// percent-encoded (`%` -> `%25`, `:` -> `%3A`); the encoded pack key never
+/// contains a colon, so the first colon still ends it and the entry id follows
+/// verbatim. Keys that contain neither character — including both integrated
+/// packs — keep the exact string they always had, so existing favourites and
+/// the pinned literals above do not move.
+///
+/// The repository still never parses this id back — it **recomputes** it from
+/// the favourites table, which is the only place the answer can be got right.
+/// See `VocabRepository.myFavourites`.
 String myFavouritesEntryId(String sourcePackKey, String sourceEntryId) =>
-    '$myFavouritesEntryPrefix$sourcePackKey:$sourceEntryId';
+    '$myFavouritesEntryPrefix${_encodeSourcePackKey(sourcePackKey)}:$sourceEntryId';
+
+/// Escapes the two characters that would make the derived id ambiguous.
+///
+/// `%` is escaped first so decoding is one-to-one; with both `%` and `:`
+/// escaped, the result contains no colon, which is what keeps the separator
+/// visible even when the source pack key is something like `a:b`.
+String _encodeSourcePackKey(String packKey) {
+  if (!packKey.contains(':') && !packKey.contains('%')) return packKey;
+  return packKey.replaceAll('%', '%25').replaceAll(':', '%3A');
+}
 
 /// The chip the pack list shows on the derived pack's row.
 ///

@@ -137,6 +137,23 @@ final class DictionaryEngine {
   final DictionaryStore _store;
   final DictionaryStemmer _stemmer;
 
+  /// Whether [close] has already run, so closing twice cannot re-close the
+  /// underlying file (and a controller disposed twice stays harmless).
+  bool _closed = false;
+
+  /// Whether [close] has released the database.
+  bool get isClosed => _closed;
+
+  /// Releases the read-only dictionary database.
+  ///
+  /// The engine is the owner of the handle opened by `openDictionaryEngine`;
+  /// disposing the [DictionaryController] that built it calls this. Idempotent.
+  Future<void> close() async {
+    if (_closed) return;
+    _closed = true;
+    await _store.close();
+  }
+
   /// The inflected forms the morphology table can produce.
   ///
   /// **Held here, and not in [DictionaryAutocomplete], on purpose.** The

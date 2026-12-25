@@ -4,6 +4,9 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:lexilearn/data/database.dart';
 import 'package:lexilearn/domain/backup_codec.dart';
 import 'package:lexilearn/domain/backup_document.dart';
+import 'package:lexilearn/domain/custom_dictionary.dart';
+import 'package:lexilearn/domain/dictionary_pack.dart';
+import 'package:lexilearn/domain/my_favourites_pack.dart';
 import 'package:lexilearn/domain/pack_codec.dart';
 import 'package:lexilearn/domain/quiz_session_result.dart';
 import 'package:lexilearn/domain/vocab_entry.dart';
@@ -60,6 +63,29 @@ final DateTime exportedAt = DateTime.utc(2026, 10, 14, 12);
 /// pack, so the fixture is built from that rather than typed out by hand — which
 /// also means it cannot drift from what the encoder actually writes.
 String jsonFor(VocabPack value) => jsonEncode(value.toJson());
+
+/// A backup document with whichever raw fields a test wants to vary.
+String _backup({
+  String? schemaVersion,
+  String exportedAt = '"2026-10-14T00:00:00Z"',
+  String packs = '[]',
+  String progress = '[]',
+  String sessions = '[]',
+  String favorites = '[]',
+  String? settings,
+}) {
+  final parts = <String>[
+    '"kind":"backup"',
+    '"schemaVersion":${schemaVersion ?? '${BackupDocument.currentSchemaVersion}'}',
+    '"exportedAt":$exportedAt',
+    '"packs":$packs',
+    '"progress":$progress',
+    '"sessions":$sessions',
+    '"favorites":$favorites',
+    if (settings != null) '"settings":$settings',
+  ];
+  return '{${parts.join(',')}}';
+}
 
 BackupDocument sample() => BackupDocument(
       exportedAt: exportedAt,
@@ -328,12 +354,13 @@ void main() {
 
     test('a v1 file is refused by name rather than half-read', () {
       // **The version bump that carried favourites in is inside the backup
-      // document.** This constant moved to 2; `databaseSchemaVersion` moved to 2
-      // later and for an unrelated reason, so the two now agree by coincidence.
-      // A file written by an older build has no `favorites` key, so reading it as
-      // "no favourites" would silently wipe the new phone's list on the restore —
-      // which is the exact data loss this change exists to stop, reintroduced from
-      // the other direction. Refuse it, and say what version the app reads.
+      // document.** This constant moved to 2 for favourites and to 3 for
+      // settings; `databaseSchemaVersion` also moved independently. A file
+      // written by an older build has no `favorites` or `settings` key, so
+      // reading it as "none" would silently wipe the new phone's data on the
+      // restore — which is the exact data loss this change exists to stop,
+      // reintroduced from the other direction. Refuse it, and say what version
+      // the app reads.
       expect(
         () => BackupCodec.decode(
             '{"kind":"backup","schemaVersion":1,'
@@ -352,33 +379,32 @@ void main() {
       // until this round the way it said so was by making them differ.**
       // Task 14's fix round moved the backup file to 2 and left the database at 1,
       // so `expect(databaseSchemaVersion, 1)` doubled as proof that nobody had
-      // merged them. The theme toggle added the `settings` table and moved the
-      // database to 2 for an entirely unrelated reason — so the two now
-      // **coincide**, and that technique has stopped working: it would pass
-      // identically whether the counters were independent or the same counter
-      // written twice.
+      // merged them. Backup v3 added `settings` and database v3 added a
+      // session-history index, independently and in different changes; the two
+      // **coincide** again by accident, so an inequality technique would stop
+      // working. It would pass identically whether the counters were independent
+      // or the same counter written twice.
       //
-      // So the purpose is re-expressed rather than the number changed. Changing
-      // the `1` to a `2` would have made this test assert the coincidence, and
-      // its `reason` string would still have been claiming the database is v1.
-      //
-      // What is pinned now: each constant to its own value, and — in the next
-      // test — each consumer to its own constant. That holds whether the numbers
-      // differ, coincide, or one overtakes the other again.
-      expect(BackupDocument.currentSchemaVersion, 2,
-          reason: 'a v1 backup file has no `favorites` key and must stay refused');
-      expect(databaseSchemaVersion, 2,
-          reason: 'the app database moved to v2 for the `settings` table, '
-              'independently of anything to do with the backup file');
+      // So the purpose is re-expressed rather than the number changed. What is
+      // pinned now: each constant to its own value, and — in the next test — each
+      // consumer to its own constant. That holds whether the numbers differ,
+      // coincide, or one overtakes the other again.
+      expect(BackupDocument.currentSchemaVersion, 3,
+          reason: 'v1 had no favorites and v2 had no settings; both must stay '
+              'refused rather than half-read');
+      expect(databaseSchemaVersion, 3,
+          reason: 'the app database moved to v2 for the settings table and '
+              'v3 for the session-history index, independently of the backup '
+              'file');
     });
 
     test('the same version number means different things to the two formats',
         () {
       // **The independence proof that does not depend on the numbers differing.**
       //
-      // `schemaVersion: 2` is accepted in a *backup* file and refused in a *pack*
+      // `schemaVersion: 3` is accepted in a *backup* file and refused in a *pack*
       // file — same number, opposite verdicts, because `BackupCodec` validates
-      // against `BackupDocument.currentSchemaVersion` (2) and `PackCodec` against
+      // against `BackupDocument.currentSchemaVersion` (3) and `PackCodec` against
       // `VocabPack.currentSchemaVersion` (1). If either codec were reading the
       // other's constant, or the wrong one were read in place of its own, one of
       // these two expectations would fail.
@@ -387,20 +413,142 @@ void main() {
       // only proves the numbers are not currently equal, which two independent
       // counters and one merged counter can both satisfy. Two consumers reading
       // one shared constant can only satisfy *this*.
-      final backup = '{"kind":"backup","schemaVersion":2,'
-          '"exportedAt":"2026-10-14T00:00:00Z",'
-          '"packs":[],"progress":[],"sessions":[]}';
+      final backup = _backup(
+        schemaVersion: '${BackupDocument.currentSchemaVersion}',
+      );
       expect(() => BackupCodec.decode(backup), returnsNormally,
-          reason: 'version 2 is what a backup file is');
+          reason: 'this is the version a backup file is');
 
-      final pack = '{"schemaVersion":2,'
-          '"packId":"p","title":"t","sourceLanguage":"en",'
-          '"targetLanguage":"ar","entries":[]}';
-      expect(() => PackCodec.decodePack(pack),
+      final packWithSameVersion = PackCodec.encodePack(VocabPack(
+        schemaVersion: BackupDocument.currentSchemaVersion,
+        packId: 'p',
+        title: 't',
+        sourceLanguage: 'en',
+        targetLanguage: 'ar',
+        entries: const <VocabEntry>[
+          VocabEntry(id: 'a', term: 'a', translations: <String>['x']),
+        ],
+      ));
+      expect(() => PackCodec.decodePack(packWithSameVersion),
           throwsA(isA<PackDecodeException>().having(
               (e) => e.message, 'message', contains('version'))),
           reason: 'the identical number is not what a pack file is - it is 1, and '
               'a reader that conflated the two counters would accept this');
+    });
+
+    test('round-trips the theme setting', () {
+      final document = BackupDocument(
+        exportedAt: exportedAt,
+        packs: const <VocabPack>[pack],
+        progress: const <WordProgress>[],
+        sessions: const <QuizSessionResult>[],
+        settings: const <String, String>{
+          themeModeSettingKey: 'dark',
+        },
+      );
+      final json = BackupCodec.encode(document);
+      expect(json, contains('"settings"'));
+      expect(json, contains('"theme_mode": "dark"'));
+
+      final decoded = BackupCodec.decode(json);
+      expect(decoded.settings, <String, String>{themeModeSettingKey: 'dark'});
+    });
+
+    test('an absent or null settings object decodes as empty', () {
+      expect(BackupCodec.decode(_backup()).settings, isEmpty);
+      expect(BackupCodec.decode(_backup(settings: 'null')).settings, isEmpty);
+      expect(BackupCodec.decode(_backup(settings: '{}')).settings, isEmpty);
+    });
+
+    test('settings are validated strictly', () {
+      final cases = <String, String>{
+        'a string': '"dark"',
+        'a list': '["dark"]',
+        'a number': '7',
+        'a non-string value': '{"theme_mode":7}',
+        'an unknown key': '{"font_size":"large"}',
+        'an unknown theme': '{"theme_mode":"purple"}',
+      };
+      for (final entry in cases.entries) {
+        expect(
+          () => BackupCodec.decode(_backup(settings: entry.value)),
+          throwsA(isA<PackDecodeException>()),
+          reason: 'settings ${entry.key} must be a sentence',
+        );
+      }
+      expect(
+        () => BackupCodec.decode(_backup(settings: '{"font_size":"large"}')),
+        throwsA(isA<PackDecodeException>()
+            .having((e) => e.message, 'message', contains('font_size'))),
+      );
+      expect(
+        () => BackupCodec.decode(_backup(settings: '{"theme_mode":"purple"}')),
+        throwsA(isA<PackDecodeException>()
+            .having((e) => e.message, 'message', contains('purple'))),
+      );
+    });
+
+    test('reserved pack ids are refused in a backup', () {
+      for (final reserved in <String>[
+        myFavouritesPackKey,
+        dictionaryPackKey,
+      ]) {
+        final encoded = jsonEncode(<String, Object?>{
+          'schemaVersion': 1,
+          'packId': reserved,
+          'title': 'Impostor',
+          'sourceLanguage': 'en',
+          'targetLanguage': 'ar',
+          'entries': <Map<String, Object?>>[
+            <String, Object?>{
+              'id': 'x-1',
+              'term': 'x',
+              'translations': <String>['س'],
+            },
+          ],
+        });
+        expect(
+          () => BackupCodec.decode(_backup(packs: '[$encoded]')),
+          throwsA(isA<PackDecodeException>()
+              .having((e) => e.message, 'message', contains(reserved))),
+          reason: '"$reserved" is reserved against backups',
+        );
+      }
+    });
+
+    test('duplicate pack ids in a backup are refused by name', () {
+      expect(
+        () => BackupCodec.decode(_backup(packs: '[${jsonFor(pack)},'
+            '${jsonFor(pack)}]')),
+        throwsA(isA<PackDecodeException>()
+            .having((e) => e.message, 'message', contains('"p"'))
+            .having((e) => e.message, 'message', contains('more than one'))),
+      );
+    });
+
+    test('the starter and custom-dictionary packs are allowed in a backup',
+        () {
+      for (final allowed in <String>[
+        starterPackKey,
+        customDictionaryPackKey,
+      ]) {
+        final encoded = jsonEncode(<String, Object?>{
+          'schemaVersion': 1,
+          'packId': allowed,
+          'title': 'Allowed',
+          'sourceLanguage': 'en',
+          'targetLanguage': 'ar',
+          'entries': <Map<String, Object?>>[
+            <String, Object?>{
+              'id': 'x-1',
+              'term': 'x',
+              'translations': <String>['س'],
+            },
+          ],
+        });
+        final decoded = BackupCodec.decode(_backup(packs: '[$encoded]'));
+        expect(decoded.packs.single.packId, allowed);
+      }
     });
 
     test('a favourite naming a pack the file does not carry is refused by name',
@@ -474,6 +622,409 @@ void main() {
           reason: 'a row of $row must be a sentence, not a raw TypeError',
         );
       }
+    });
+
+    group('malformed input is always a PackDecodeException', () {
+      const version = BackupDocument.currentSchemaVersion;
+
+      String document({
+        String exportedAt = '"2026-10-14T00:00:00Z"',
+        String schemaVersion = '$version',
+        String packs = '[]',
+        String progress = '[]',
+        String sessions = '[]',
+        String favorites = '[]',
+        String? settings,
+      }) =>
+          _backup(
+            exportedAt: exportedAt,
+            schemaVersion: schemaVersion,
+            packs: packs,
+            progress: progress,
+            sessions: sessions,
+            favorites: favorites,
+            settings: settings,
+          );
+
+      test('a non-numeric schemaVersion is a sentence, not a TypeError', () {
+        for (final bad in <String>['"2"', 'null', 'true', '[]', '{}']) {
+          expect(
+            () => BackupCodec.decode(document(schemaVersion: bad)),
+            throwsA(isA<PackDecodeException>()),
+            reason: 'schemaVersion $bad',
+          );
+        }
+      });
+
+      test('a non-integer schemaVersion is refused instead of truncated', () {
+        for (final bad in <String>['$version.5', '2.5', '1.9']) {
+          expect(
+            () => BackupCodec.decode(document(schemaVersion: bad)),
+            throwsA(isA<PackDecodeException>().having(
+              (e) => e.message,
+              'message',
+              contains('whole number'),
+            )),
+            reason: 'schemaVersion $bad',
+          );
+        }
+        // A whole number written with a decimal point is still whole.
+        expect(() => BackupCodec.decode(document(schemaVersion: '$version.0')),
+            returnsNormally);
+      });
+
+      test('an invalid exportedAt is a sentence, not a FormatException', () {
+        for (final bad in <String>['"not a date"', '7', 'null', '""']) {
+          expect(
+            () => BackupCodec.decode(document(exportedAt: bad)),
+            throwsA(isA<PackDecodeException>().having(
+              (e) => e.message,
+              'message',
+              contains('exportedAt'),
+            )),
+            reason: 'exportedAt $bad',
+          );
+        }
+      });
+
+      test('a non-object row in any list is a PackDecodeException', () {
+        final cases = <String, String>{
+          'packs': document(packs: '[7]'),
+          'progress': document(progress: '[7]'),
+          'sessions': document(sessions: '[7]'),
+          'favorites': document(favorites: '[7]'),
+        };
+        for (final entry in cases.entries) {
+          expect(
+            () => BackupCodec.decode(entry.value),
+            throwsA(isA<PackDecodeException>()),
+            reason: 'a non-object row in "${entry.key}"',
+          );
+        }
+      });
+
+      test('a malformed pack row is a PackDecodeException', () {
+        for (final bad in <String>[
+          '{"schemaVersion":1,"packId":"p","title":"t","entries":7}',
+          '{"schemaVersion":1,"packId":"p","title":"t","entries":[7]}',
+          '{"schemaVersion":1,"packId":"p","title":"t","entries":'
+              '[{"id":"a","term":"a","translations":["x"],"phonetic":7}]}',
+          '{"schemaVersion":1,"packId":"p","title":"t","entries":'
+              '[{"id":"a","term":"a","translations":["x"],"synonyms":[7]}]}',
+        ]) {
+          expect(
+            () => BackupCodec.decode(document(packs: '[$bad]')),
+            throwsA(isA<PackDecodeException>()),
+            reason: 'pack $bad',
+          );
+        }
+      });
+
+      test('an empty pack in a backup is refused rather than installed', () {
+        expect(
+          () => BackupCodec.decode(document(packs: '['
+              '{"schemaVersion":1,"packId":"p","title":"t",'
+              '"sourceLanguage":"en","targetLanguage":"ar","entries":[]}]')),
+          throwsA(isA<PackDecodeException>()
+              .having((e) => e.message, 'message', contains('no entries'))),
+        );
+      });
+
+      test('a pack in a backup is validated as strictly as a pack file', () {
+        final badEntries = <String, String>{
+          'a non-object entry': '[7]',
+          'a missing id': '[{"term":"a","translations":["x"]}]',
+          'a blank term': '[{"id":"a","term":"  ","translations":["x"]}]',
+          'an empty translations list':
+              '[{"id":"a","term":"a","translations":[]}]',
+          'a blank translation':
+              '[{"id":"a","term":"a","translations":["  "]}]',
+          'a non-string translation':
+              '[{"id":"a","term":"a","translations":["x",7]}]',
+          'a duplicate id': '[{"id":"a","term":"a","translations":["x"]},'
+              '{"id":"a","term":"b","translations":["y"]}]',
+        };
+        for (final entry in badEntries.entries) {
+          final bad = '{"schemaVersion":1,"packId":"p","title":"t",'
+              '"sourceLanguage":"en","targetLanguage":"ar",'
+              '"entries":${entry.value}}';
+          expect(
+            () => BackupCodec.decode(document(packs: '[$bad]')),
+            throwsA(isA<PackDecodeException>()),
+            reason: entry.key,
+          );
+        }
+      });
+
+      test('per-pack schemaVersion is checked in a backup', () {
+        for (final bad in <String>[
+          '2',
+          '99',
+          '1.5',
+          '"1"',
+        ]) {
+          final packJson = '{"schemaVersion":$bad,"packId":"p","title":"t",'
+              '"sourceLanguage":"en","targetLanguage":"ar","entries":'
+              '[{"id":"a","term":"a","translations":["x"]}]}';
+          expect(
+            () => BackupCodec.decode(document(packs: '[$packJson]')),
+            throwsA(isA<PackDecodeException>()),
+            reason: 'pack schemaVersion $bad',
+          );
+        }
+      });
+
+      test('a backup pack over the entry cap is refused', () {
+        final tooMany = <String, Object?>{
+          'schemaVersion': 1,
+          'packId': 'big',
+          'title': 'Big',
+          'sourceLanguage': 'en',
+          'targetLanguage': 'ar',
+          'entries': <Map<String, Object?>>[
+            for (var i = 0; i <= PackCodec.maxEntriesPerPack; i++)
+              <String, Object?>{
+                'id': 'e$i',
+                'term': 'w$i',
+                'translations': <String>['x'],
+              },
+          ],
+        };
+        expect(
+          () => BackupCodec.decode(
+              document(packs: jsonEncode(<Object?>[tooMany]))),
+          throwsA(isA<PackDecodeException>().having((e) => e.message,
+              'message', contains('${PackCodec.maxEntriesPerPack}'))),
+        );
+      });
+
+      test('progress counts reject negative, fractional and impossible values',
+          () {
+        final badRows = <Map<String, Object?>>[
+          <String, Object?>{
+            'entryId': 'a',
+            'packKey': 'p',
+            'attempts': -1,
+          },
+          <String, Object?>{
+            'entryId': 'a',
+            'packKey': 'p',
+            'attempts': 2,
+            'correct': -1,
+          },
+          <String, Object?>{
+            'entryId': 'a',
+            'packKey': 'p',
+            'attempts': 2,
+            'correct': 3,
+          },
+          <String, Object?>{
+            'entryId': 'a',
+            'packKey': 'p',
+            'attempts': 1.5,
+          },
+          <String, Object?>{
+            'entryId': 'a',
+            'packKey': 'p',
+            'correct': 0.5,
+          },
+        ];
+        for (final row in badRows) {
+          expect(
+            () => BackupCodec.decode(document(
+              packs: '[${jsonFor(pack)}]',
+              progress: '[${jsonEncode(row)}]',
+            )),
+            throwsA(isA<PackDecodeException>()),
+            reason: 'progress row $row',
+          );
+        }
+        final accepted = BackupCodec.decode(document(
+          packs: '[${jsonFor(pack)}]',
+          progress: '[{"entryId":"a","packKey":"p",'
+              '"attempts":2.0,"correct":1.0}]',
+        ));
+        expect(accepted.progress.single.attempts, 2);
+        expect(accepted.progress.single.correct, 1);
+      });
+
+      test('malformed progress rows are refused', () {
+        final rows = <String>[
+          '{"packKey":"p"}',
+          '{"entryId":"a"}',
+          '{"entryId":7,"packKey":"p"}',
+          '{"entryId":"a","packKey":7}',
+          '{"entryId":"a","packKey":"p","attempts":"5"}',
+          '{"entryId":"a","packKey":"p","correct":{}}',
+          '{"entryId":"a","packKey":"p","lastSeenAt":7}',
+          '{"entryId":"a","packKey":"p","lastSeenAt":"nope"}',
+        ];
+        for (final row in rows) {
+          expect(
+            () => BackupCodec.decode(document(
+              packs: '[${jsonFor(pack)}]',
+              progress: '[$row]',
+            )),
+            throwsA(isA<PackDecodeException>()),
+            reason: 'progress row $row',
+          );
+        }
+      });
+
+      test('malformed session rows are refused', () {
+        final rows = <String>[
+          '{"startedAt":"2026-10-14T00:00:00Z"}',
+          '{"packKey":"p"}',
+          '{"packKey":7,"startedAt":"2026-10-14T00:00:00Z"}',
+          '{"packKey":"p","startedAt":7}',
+          '{"packKey":"p","startedAt":"nope"}',
+          '{"packKey":"p","startedAt":"2026-10-14T00:00:00Z","totalQuestions":"4"}',
+          '{"packKey":"p","startedAt":"2026-10-14T00:00:00Z","correctCount":[]}',
+        ];
+        for (final row in rows) {
+          expect(
+            () => BackupCodec.decode(document(
+              packs: '[${jsonFor(pack)}]',
+              sessions: '[$row]',
+            )),
+            throwsA(isA<PackDecodeException>()),
+            reason: 'session row $row',
+          );
+        }
+      });
+
+      test('session counts reject negative, fractional and impossible values',
+          () {
+        final badRows = <Map<String, Object?>>[
+          <String, Object?>{
+            'packKey': 'p',
+            'startedAt': '2026-10-14T00:00:00Z',
+            'totalQuestions': -1,
+          },
+          <String, Object?>{
+            'packKey': 'p',
+            'startedAt': '2026-10-14T00:00:00Z',
+            'totalQuestions': 2,
+            'correctCount': -1,
+          },
+          <String, Object?>{
+            'packKey': 'p',
+            'startedAt': '2026-10-14T00:00:00Z',
+            'totalQuestions': 2,
+            'correctCount': 3,
+          },
+          <String, Object?>{
+            'packKey': 'p',
+            'startedAt': '2026-10-14T00:00:00Z',
+            'totalQuestions': 2.5,
+          },
+          <String, Object?>{
+            'packKey': 'p',
+            'startedAt': '2026-10-14T00:00:00Z',
+            'totalQuestions': 2,
+            'correctCount': 1.5,
+          },
+        ];
+        for (final row in badRows) {
+          expect(
+            () => BackupCodec.decode(document(
+              packs: '[${jsonFor(pack)}]',
+              sessions: '[${jsonEncode(row)}]',
+            )),
+            throwsA(isA<PackDecodeException>()),
+            reason: 'session row $row',
+          );
+        }
+        final accepted = BackupCodec.decode(document(
+          packs: '[${jsonFor(pack)}]',
+          sessions: '[{"packKey":"p",'
+              '"startedAt":"2026-10-14T00:00:00Z",'
+              '"totalQuestions":4.0,"correctCount":3.0}]',
+        ));
+        expect(accepted.sessions.single.totalQuestions, 4);
+        expect(accepted.sessions.single.correctCount, 3);
+      });
+
+      test('progress and sessions must name a pack the file carries', () {
+        expect(
+          () => BackupCodec.decode(document(
+            packs: '[${jsonFor(pack)}]',
+            progress: '[{"entryId":"a","packKey":"ghost"}]',
+          )),
+          throwsA(isA<PackDecodeException>()
+              .having((e) => e.message, 'message', contains('ghost'))
+              .having((e) => e.message, 'message', contains('progress'))),
+        );
+        expect(
+          () => BackupCodec.decode(document(
+            packs: '[${jsonFor(pack)}]',
+            sessions: '[{"packKey":"ghost",'
+                '"startedAt":"2026-10-14T00:00:00Z"}]',
+          )),
+          throwsA(isA<PackDecodeException>()
+              .having((e) => e.message, 'message', contains('ghost'))
+              .having((e) => e.message, 'message', contains('sessions'))),
+        );
+      });
+
+      test('a progress row under the derived pack is an orphan, but the '
+          'dictionary is legitimate', () {
+        expect(
+          () => BackupCodec.decode(document(
+            packs: '[${jsonFor(pack)}]',
+            progress: '[{"entryId":"a","packKey":"$myFavouritesPackKey"}]',
+          )),
+          throwsA(isA<PackDecodeException>()
+              .having((e) => e.message, 'message', contains('progress'))
+              .having((e) => e.message, 'message',
+                  contains(myFavouritesPackKey))),
+        );
+        final decoded = BackupCodec.decode(document(
+          packs: '[${jsonFor(pack)}]',
+          progress: '[{"entryId":"a","packKey":"$dictionaryPackKey"}]',
+        ));
+        expect(decoded.progress.single.packKey, dictionaryPackKey);
+      });
+
+      test('dictionary favourites are legitimate while an orphan under any '
+          'other pack is refused', () {
+        final decoded = BackupCodec.decode(document(
+          packs: '[${jsonFor(pack)}]',
+          favorites: '[{"packKey":"$dictionaryPackKey",'
+              '"entryId":"dict:abandon"}]',
+        ));
+        expect(decoded.favorites.single.packKey, dictionaryPackKey);
+        expect(
+          () => BackupCodec.decode(document(
+            packs: '[${jsonFor(pack)}]',
+            favorites: '[{"packKey":"$myFavouritesPackKey",'
+                '"entryId":"derived:1"}]',
+          )),
+          throwsA(isA<PackDecodeException>()
+              .having((e) => e.message, 'message', contains('favorites'))
+              .having((e) => e.message, 'message', contains(myFavouritesPackKey))),
+        );
+      });
+
+      test('dictionary progress and dictionary or derived-pack sessions are '
+          'legitimate', () {
+        final decoded = BackupCodec.decode(document(
+          packs: '[${jsonFor(pack)}]',
+          progress: '[{"entryId":"dict:abandon","packKey":"$dictionaryPackKey"}]',
+          sessions: '['
+              '{"packKey":"$dictionaryPackKey",'
+              '"startedAt":"2026-10-14T00:00:00Z","totalQuestions":4,'
+              '"correctCount":3},'
+              '{"packKey":"$myFavouritesPackKey",'
+              '"startedAt":"2026-10-14T01:00:00Z","totalQuestions":5,'
+              '"correctCount":2}]',
+        ));
+        expect(decoded.progress.single.packKey, dictionaryPackKey);
+        expect(
+          decoded.sessions.map((session) => session.packKey).toList(),
+          <String>[dictionaryPackKey, myFavouritesPackKey],
+        );
+      });
     });
   });
 }

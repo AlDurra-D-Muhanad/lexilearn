@@ -1,6 +1,7 @@
 import 'dart:math';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:lexilearn/data/pack_dao.dart';
 import 'package:lexilearn/data/vocab_repository.dart';
 import 'package:lexilearn/domain/vocab_entry.dart';
 import 'package:lexilearn/domain/vocab_pack.dart';
@@ -63,11 +64,17 @@ void main() {
 
   tearDown(() => harness.dispose());
 
-  FlashcardController build({int count = 3, int seed = 5}) => FlashcardController(
+  FlashcardController build({
+    int count = 3,
+    int seed = 5,
+    DateTime Function()? clock,
+  }) =>
+      FlashcardController(
         repository: harness.repository,
         packKey: 'p',
         cardCount: count,
         random: Random(seed),
+        clock: clock,
       );
 
   test('starts with the first card showing the term only', () async {
@@ -224,8 +231,22 @@ void main() {
   });
 
   test('an empty pack finishes immediately instead of throwing', () async {
-    await harness.repository.importPack('{"schemaVersion":1,"packId":"empty",'
-        '"title":"E","sourceLanguage":"en","targetLanguage":"ar","entries":[]}');
+    // `importPack` refuses an empty pack now, so the row is written straight
+    // through the DAO: an existing database can still hold an empty pack from
+    // an older build, and the controller has to survive it. The domain
+    // constructor stays permissive for exactly this setup.
+    await PackDao(harness.database).insertPack(
+      const VocabPack(
+        schemaVersion: 1,
+        packId: 'empty',
+        title: 'E',
+        sourceLanguage: 'en',
+        targetLanguage: 'ar',
+        entries: <VocabEntry>[],
+      ),
+      isBundled: false,
+      importedAt: DateTime.utc(2026, 10, 14, 12),
+    );
     final controller = FlashcardController(
       repository: harness.repository,
       packKey: 'empty',
@@ -423,5 +444,94 @@ test('notifies once per state change and never after dispose', () async {
     // flight when the screen is torn down. `docs/engineering-standards.md` §1 is
     // about claims that cannot fail; this is the check that the guard is real.
     await controller.answer(knewIt: true);
+  });
+
+  group('double-tap guard', () {
+    test('a token from a consumed deal is ignored without mutating', () async {
+      final controller = build(count: 3);
+      await controller.start();
+      final stale = controller.dealToken;
+      await controller.answer(knewIt: true, token: stale);
+      expect(controller.index, 1);
+
+      var notifications = 0;
+      controller.addListener(() => notifications++);
+      final current = controller.current;
+      await controller.answer(knewIt: false, token: stale);
+
+      expect(controller.index, 1);
+      expect(controller.knownCount, 1);
+      expect(controller.current, same(current));
+      expect(notifications, 0);
+      final stats = await harness.repository.stats('p');
+      expect(stats.totalAttempts, 1);
+    });
+
+    test('a token-bearing answer inside the debounce window is ignored',
+        () async {
+      var now = DateTime.utc(2026, 10, 14, 12);
+      final controller = build(count: 3, clock: () => now);
+      await controller.start();
+
+      await controller.answer(knewIt: true, token: controller.dealToken);
+      final afterFirst = controller.current;
+
+      now = now.add(
+        FlashcardController.answerDebounce - const Duration(milliseconds: 1),
+      );
+      await controller.answer(knewIt: false, token: controller.dealToken);
+
+      expect(controller.index, 1,
+          reason: 'the second tap of a double tap must be ignored');
+      expect(controller.knownCount, 1);
+      expect(controller.current, same(afterFirst));
+
+      now = now.add(const Duration(milliseconds: 1));
+      await controller.answer(knewIt: false, token: controller.dealToken);
+
+      expect(controller.index, 2);
+      expect(controller.knownCount, 1);
+      final stats = await harness.repository.stats('p');
+      expect(stats.totalAttempts, 2);
+    });
+
+    test('tokenless answers bypass the token and the debounce', () async {
+      final controller = build(
+        count: 3,
+        clock: () => DateTime.utc(2026, 10, 14, 12),
+      );
+      await controller.start();
+
+      await controller.answer(knewIt: true);
+      await controller.answer(knewIt: false);
+
+      expect(controller.index, 2);
+      expect(controller.knownCount, 1);
+    });
+
+    test('start issues a fresh token and clears the debounce timestamp',
+        () async {
+      var now = DateTime.utc(2026, 10, 14, 12);
+      final controller = build(count: 3, clock: () => now);
+      await controller.start();
+      final first = controller.dealToken;
+      await controller.answer(knewIt: true, token: first);
+      expect(controller.dealToken, isNot(first));
+
+      await controller.start();
+      final restarted = controller.dealToken;
+      final indexAfterRestart = controller.index;
+      var notifications = 0;
+      controller.addListener(() => notifications++);
+
+      await controller.answer(knewIt: true, token: first);
+      expect(controller.index, indexAfterRestart,
+          reason: 'a token from before the restart must be refused');
+      expect(notifications, 0);
+
+      await controller.answer(knewIt: true, token: restarted);
+      expect(controller.index, indexAfterRestart + 1,
+          reason: 'a fresh deal is accepted immediately');
+    });
   });
 }

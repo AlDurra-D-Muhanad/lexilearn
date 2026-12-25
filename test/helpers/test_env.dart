@@ -6,6 +6,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:lexilearn/app.dart';
 import 'package:lexilearn/data/database.dart';
 import 'package:lexilearn/data/vocab_repository.dart';
+import 'package:lexilearn/domain/dictionary_pack.dart';
 import 'package:lexilearn/domain/pack_codec.dart';
 import 'package:lexilearn/domain/vocab_pack.dart';
 import 'package:lexilearn/ui/dictionary/dictionary_controller.dart';
@@ -97,7 +98,16 @@ class TestHarness {
       clock: () => now ?? DateTime.utc(2026, 10, 14, 12),
     );
     for (final pack in packs) {
-      await repository.importPack(PackCodec.encodePack(pack));
+      final json = PackCodec.encodePack(pack);
+      // **The starter set is seeded the way the app seeds it.** `importPack`
+      // refuses every built-in key now, and a fixture standing in for the
+      // shipped starter set is a bundled pack, not an imported file claiming
+      // its name.
+      if (pack.packId == starterPackKey) {
+        await repository.seedBundledPack(json);
+      } else {
+        await repository.importPack(json);
+      }
     }
     return TestHarness._(counted, db, repository);
   }
