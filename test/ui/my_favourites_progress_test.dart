@@ -1,6 +1,6 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:lexilearn/data/vocab_repository.dart';
-import 'package:lexilearn/domain/dictionary_pack.dart';
+import 'package:lexilearn/domain/study_packs.dart';
 import 'package:lexilearn/domain/my_favourites_pack.dart';
 import 'package:lexilearn/domain/vocab_entry.dart';
 import 'package:lexilearn/domain/vocab_pack.dart';

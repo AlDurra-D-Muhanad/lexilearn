@@ -1,5 +1,11 @@
 # "My Favourites" — a pack that is derived, not stored
 
+> **Historical specification (2.0.x).** The full 31,600-word dictionary named
+> below was retired in 2.2.0 and replaced by the translation feature; the
+> derived-pack mechanics described here still hold for whatever packs remain
+> (the starter pack, custom dictionaries, and the bundled translation pair's
+> word-of-the-day entries).
+
 **The user's words:** «حزمة مفضلتي يجب ان تكون مستقلة تزداد كلماتها و تنقص كلما اضاف
 المستخدم كلمة الى المفضلة او ازال كلمة اي اي بكل بساطة هي حزمة جديدة يتم ملؤها و تفريغها
 من قبل المستخدم عبر اضافة كلمة او ازالة كلمة من اي من الحزمتين المدمجتين حاليا.»

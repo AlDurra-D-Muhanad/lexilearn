@@ -101,12 +101,13 @@ class FavoriteDao {
         conflictAlgorithm: ConflictAlgorithm.replace,
       );
 
-  /// Deletes one pack's saved words, used by a backup restore for the
-  /// dictionary row that survives the restore.
+  /// Deletes every saved word filed under [packKey].
   ///
-  /// Other packs lose their favourites through `favorites.pack_key`'s cascade
-  /// when the pack row is deleted; the dictionary's row is kept, so its stale
-  /// favourites need this explicit delete instead.
+  /// Packs lose their favourites through `favorites.pack_key`'s cascade when
+  /// the pack row is deleted. A key whose row is not deleted needs this
+  /// explicit delete instead — the retired dictionary's row was once kept
+  /// across a restore for that reason, and its key is now reserved only so
+  /// leftovers are purged and files claiming it are refused.
   Future<void> clear(
     String packKey, {
     DatabaseExecutor? executor,
@@ -121,8 +122,8 @@ class FavoriteDao {
   ///
   /// **One count, not the whole derived pack.** `packs()` needs only the size to
   /// decide whether «مفضلتي» has anything in it, and resolving every favourite
-  /// against its source pack (and the dictionary engine) just to call `.length`
-  /// made opening the pack list read every saved word.
+  /// against its source pack just to call `.length` made opening the pack list
+  /// read every saved word.
   Future<int> count() async {
     final rows = await _db.rawQuery('SELECT COUNT(*) AS n FROM favorites');
     return (rows.first['n']! as num).toInt();
@@ -175,10 +176,9 @@ class FavoriteDao {
   /// Every saved word on the device, with the pack it was saved from.
   ///
   /// **The whole table, not one pack's slice of it.** The derived "My
-  /// Favourites" pack is built from the favourites of *both* integrated packs,
-  /// and the two live in different places — the starter set in this table, the
-  /// dictionary in a read-only file of its own — so the only place that knows
-  /// about every saved word at once is this one.
+  /// Favourites" pack is built from the favourites of every stored pack — the
+  /// starter set, the user's custom dictionary and imports — so the only
+  /// place that knows about every saved word at once is this one.
   ///
   /// **Ordered by `(pack_key, entry_id)`, and the order is the point.** The
   /// derived pack's contents have to be the same on every derivation, or the
@@ -187,9 +187,10 @@ class FavoriteDao {
   /// guaranteed by SQLite, so the order is asked for rather than assumed.
   ///
   /// **Rows, not entries.** Which source owns a row is a fact only the caller
-  /// can act on — it has to resolve the entry against the right source — and a
-  /// join here would make this DAO know about `entries` and about the
-  /// dictionary, which it has no other reason to.
+  /// can act on — it has to resolve the entry against the right pack, and skip
+  /// rows left under the retired dictionary's reserved key — and a join here
+  /// would make this DAO know about `entries`, which it has no other reason
+  /// to.
   Future<List<({String packKey, String entryId})>> allFavorites() async {
     final rows = await _db.query(
       'favorites',

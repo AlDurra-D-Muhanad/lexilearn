@@ -19,10 +19,10 @@ class PackCodec {
 
   /// The largest number of entries one pack file may carry.
   ///
-  /// The shipped starter set has a few hundred entries and the dictionary is
-  /// not imported through this codec at all. A bound keeps a hand-edited or
-  /// hostile file from asking the app to allocate an unbounded list of entries
-  /// while it is being decoded.
+  /// The shipped starter set has a few hundred entries, and no current pack
+  /// comes anywhere near this bound. A bound keeps a hand-edited or hostile
+  /// file from asking the app to allocate an unbounded list of entries while
+  /// it is being decoded.
   static const int maxEntriesPerPack = 10000;
 
   static Map<String, Object?> decodeDocument(String jsonText) {

@@ -19,7 +19,9 @@ const String _aboutTitle = 'حول التطبيق';
 const String _aboutSubtitle = 'الإصدار والمطور والمصادر';
 const String _privacyTitle = 'خصوصيتك أولاً';
 const String _privacyBody =
-    'كل بياناتك محفوظة على جهازك، والتطبيق يعمل دون إنترنت ولا يطلب أي أذونات.';
+    'الترجمة تعمل على جهازك دون إنترنت. يُستخدم الإنترنت فقط لتنزيل حزم '
+    'اللغات التي تختارها. لا حسابات ولا تتبّع ولا أذونات تخزين، وكل بياناتك '
+    'محفوظة على جهازك.';
 const String _versionLabel = 'الإصدار';
 
 /// The brand's fourth destination: `المزيد`, reached from the bottom bar.

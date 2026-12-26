@@ -314,18 +314,52 @@ was never given its own row, tree-shaking was not credited, and R8 was underesti
 If `lib/arm64-v8a/libflutter.so` is absent, the build is debug or profile and the figure is
 meaningless.
 
+### 2.2.0 baseline — bundled offline translator
+
+The app now ships the Arabic↔English Bergamot runtime and its two model directions, so
+the arm64 release APK is no longer a ~31 MiB download. Measured 26 December 2026 with
+`dart run tool/build.dart apk --release --target-platform android-arm,android-arm64 --split-per-abi --no-pub`:
+
+| APK | Bytes | Size |
+|---|---|---|
+| `app-armeabi-v7a-release.apk` | 70,932,197 | **67.65 MiB** / 70.93 MB |
+| `app-arm64-v8a-release.apk` | 73,437,651 | **70.04 MiB** / 73.44 MB |
+
+The growth over 2.1.0 (28.44 / 30.83 MiB) is the bundled assets, which stay compressed
+inside the APK: the two `model.*.intgemm.alphas.bin` files (31,561,787 B each on disk),
+two lexicons, two `vocab.*.spm` files (~69 MiB total uncompressed), the WASM runtime
+(5,174,294 B) and the Bergamot JS glue, plus the 54-bundle `catalog.json` (139,974 B).
+`tool/verify_release_offline.ps1`'s arm64 size budget is now **120 MB** (decimal).
+
 ---
 
-## 12. Offline is a legal claim, not a feature description
+## 12. Network is one permission for one job: opt-in bundle downloads
 
-`docs/privacy-policy.md` will say the app has no internet permission. **Verified from the built
-release artefact:** the merged `AndroidManifest.xml` inside the release APK contains no `INTERNET`,
-no `ACCESS_NETWORK_STATE`, no `READ_EXTERNAL_STORAGE`, no `MANAGE_EXTERNAL_STORAGE`.
+`docs/privacy-policy.md` says translation runs on the device, that the Arabic–English
+pair is fully offline, and that the **only** network capability is downloading optional
+language bundles the user chooses. **Verified from the built release artefact:** the merged
+`AndroidManifest.xml` inside the release APK declares exactly two permissions:
 
-`android/app/src/main/AndroidManifest.xml` declares **no permissions at all**. `INTERNET` appears only
-in the `debug/` and `profile/` manifests, which Flutter adds for the debugger and which never ship.
+- `android.permission.INTERNET` — required, used only to download the language bundles the
+  user selects. `lib/data/translation/http_bundle_fetcher.dart` is the only HTTP client;
+- `com.lexilearn.lexilearn.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION` — AndroidX Core's
+  signature-level internal permission, added by the library and granting nothing outside
+  the app.
 
-Re-verify after any dependency change.
+**Nothing else.** In particular there is no `ACCESS_NETWORK_STATE` (the downloader never
+inspects connectivity), no `READ_EXTERNAL_STORAGE`, no `WRITE_EXTERNAL_STORAGE`, and no
+`MANAGE_EXTERNAL_STORAGE`. `android/app/src/main/AndroidManifest.xml` declares only
+`INTERNET`; no used plugin contributes another permission (`url_launcher_android` and the
+rest contribute none — pinned by `test/ui/app_settings_test.dart`).
+
+`tool/verify_release_offline.ps1` is the release gate: `aapt2 dump permissions` must report
+`INTERNET` and only the AndroidX internal permission, and a raw UTF-16LE byte scan of the
+**inflated** `AndroidManifest.xml` (the manifest entry is deflated in a release APK, so
+scanning the APK file bytes directly proves nothing) must find `INTERNET` and no forbidden
+permission. Either failing exits non-zero.
+
+Re-verify after any dependency change. Adding a plugin that contributes a permission fails
+the gate on purpose; justify it in the privacy policy and this section first, or drop it.
 
 ---
 
@@ -421,12 +455,3 @@ Three failure kinds, tracked separately under §9. One more, observed on this pr
 **A subagent that dies mid-task leaves partial work that may be analyzer-clean but is untested.** The
 right response is to check what exists, run the analyser yourself, and hand over a diagnosis — not to
 restart. Restarting throws away correct work and costs a full dispatch.
-
-`docs/privacy-policy.md` will say the app has no internet permission. **Verified from the built
-release artefact:** the merged `AndroidManifest.xml` inside the release APK contains no `INTERNET`,
-no `ACCESS_NETWORK_STATE`, no `READ_EXTERNAL_STORAGE`, no `MANAGE_EXTERNAL_STORAGE`.
-
-`android/app/src/main/AndroidManifest.xml` declares **no permissions at all**. `INTERNET` appears only
-in the `debug/` and `profile/` manifests, which Flutter adds for the debugger and which never ship.
-
-Re-verify after any dependency change.

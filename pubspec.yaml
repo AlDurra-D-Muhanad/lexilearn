@@ -23,7 +23,7 @@ publish_to: 'none' # Remove this line if you wish to publish to pub.dev
 # `tool/build.dart` fills in from *this* line, so the screen cannot drift
 # from the manifest. `test/design/app_version_test.dart` fails if the two
 # disagree.
-version: 2.1.0+3
+version: 2.2.0+4
 
 environment:
   sdk: ^3.12.2
@@ -90,14 +90,16 @@ flutter:
   uses-material-design: true
   assets:
     - assets/packs/
-    # The dictionary, as a finished SQLite file.
-    #
-    # **The build happens offline, once.** `tool/build_dictionary_db.dart` turns
-    # the 12 MB source JSON into this file; the app parses no JSON at start-up
-    # and never pays for the build. The file is read-only reference and it is
-    # a separate file from the app's own database, so `databaseSchemaVersion`
-    # stays at 2 and a backup never carries 26 MB of dictionary.
-    - assets/dictionary/
+    # The on-device Bergamot runtime: wasm glue, worker, and the page that hosts
+    # it in an off-screen WebView. Serving happens in the native WebView host.
+    - assets/bergamot/
+    - assets/bergamot/worker/
+    # The translation bundle catalogue, plus the bundled bidirectional
+    # Arabic<==>English models. Every other language bundle is downloaded inside
+    # the app and stored under the app's private files directory.
+    - assets/translation/
+    - assets/translation/ar/ar-en/
+    - assets/translation/ar/en-ar/
     # The user's own photographs, shipped as bundled local assets.
     #
     # **No network, no permission, nothing added to the offline guarantee.**

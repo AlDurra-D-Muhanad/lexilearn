@@ -287,8 +287,9 @@ void main() {
         find.descendant(
             of: find.byType(SettingsScreen),
             matching: find.byType(AppSurface)),
-        findsNWidgets(2),
-        reason: 'the theme selector and the single pack row',
+        findsNWidgets(3),
+        reason: 'the theme selector, the translation bundles entry and the '
+            'single pack row',
       );
       expect(find.byType(Card), findsNothing);
     });

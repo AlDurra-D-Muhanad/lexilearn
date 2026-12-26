@@ -117,7 +117,7 @@ class FlashcardsScreen extends StatelessWidget {
 
   /// The pack's **name**, for the badge that names it.
   ///
-  /// **The name, never the key.** The key is `dictionary_en_ar` - an
+  /// **The name, never the key.** The key is `english_ar_v1` - an
   /// identifier, and this badge is in front of the user. The shell resolves it
   /// with the pack list it reads at start-up and hands it down.
   final String packTitle;

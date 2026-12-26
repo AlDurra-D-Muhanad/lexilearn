@@ -89,7 +89,7 @@ class QuizSetupScreen extends StatelessWidget {
 
   /// The pack's **name**, for the pill above the pack picker.
   ///
-  /// **The name, never the key.** The key is `dictionary_en_ar` — an
+  /// **The name, never the key.** The key is `english_ar_v1` — an
   /// identifier, and this pill is in front of the user. The shell resolves it
   /// with the pack list it reads at start-up and hands it down, so the pill is
   /// on screen the instant this destination mounts and never waits on a read.
@@ -243,7 +243,7 @@ class _QuizSetupFormState extends State<_QuizSetupForm> {
   /// for.
   ///
   /// The app's own cap still applies, and it is the smaller of the two that
-  /// wins: a hundred-question session over the dictionary is a hundred
+  /// wins: a hundred-question session over the full pack is a hundred
   /// questions, and a hundred-question session over a one-word pack is one
   /// question.
   int _maxFor(PackSummary pack) =>
@@ -605,7 +605,7 @@ class _QuizSetupFormState extends State<_QuizSetupForm> {
 /// test switches here and `pumpAndSettle()`s without a `runAsync` turn for the
 /// pack list below, so anything waiting on that read would never be found.
 ///
-/// **The name, not the key.** A pack's key is an identifier — `dictionary_en_ar`
+/// **The name, not the key.** A pack's key is an identifier — `english_ar_v1`
 /// — and this pill is in front of the user. `HomeScreen` and `MoreScreen` draw
 /// the same pill the same way.
 class _PackPill extends StatelessWidget {

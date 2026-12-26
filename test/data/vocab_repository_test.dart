@@ -4,10 +4,11 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:lexilearn/domain/backup_codec.dart';
 import 'package:lexilearn/domain/backup_document.dart';
 import 'package:lexilearn/domain/custom_dictionary.dart';
-import 'package:lexilearn/domain/dictionary_pack.dart';
+import 'package:lexilearn/domain/legacy_dictionary.dart';
 import 'package:lexilearn/domain/my_favourites_pack.dart';
 import 'package:lexilearn/domain/pack_codec.dart';
 import 'package:lexilearn/domain/quiz_session_result.dart';
+import 'package:lexilearn/domain/study_packs.dart';
 import 'package:lexilearn/domain/vocab_entry.dart';
 import 'package:lexilearn/domain/vocab_pack.dart';
 import 'package:lexilearn/domain/word_progress.dart';
@@ -1042,9 +1043,6 @@ void main() {
     // milliseconds, so it is slack rather than a tuning target: far below any
     // plausible suite timeout, far above a healthy restore.
     final two = await twoPackHarness();
-    // The dictionary's row makes the restore's kept-dictionary branch run,
-    // which is the only path that reaches `_favorites.clear`.
-    await two.repository.ensureDictionaryPack();
     await two.repository.recordAnswer(
         packKey: 'en_ar', entryId: 'fever-1', wasCorrect: true);
     await two.repository.recordAnswer(
@@ -1227,9 +1225,9 @@ void main() {
           .addCustomWord(term: 'serendipity', meaning: 'حظ سعيد');
 
       await expectLater(
-        harness.repository.exportPackJson(dictionaryPackKey),
+        harness.repository.exportPackJson(legacyDictionaryPackKey),
         throwsA(isA<PackDecodeException>().having((e) => e.message, 'message',
-            allOf(contains('dictionary'), contains('reference data')))),
+            allOf(contains('dictionary'), contains('retired')))),
       );
       await expectLater(
         harness.repository.exportPackJson(myFavouritesPackKey),
@@ -1249,15 +1247,14 @@ void main() {
           contains('fever-1'));
     });
 
-    test('deletePack refuses built-in, starter, own-dictionary and derived '
+    test('deletePack refuses retired, starter, own-dictionary and derived '
         'packs', () async {
-      await harness.repository.ensureDictionaryPack();
       await harness.repository
           .addCustomWord(term: 'serendipity', meaning: 'حظ سعيد');
       final before = await _snapshot(harness);
 
       for (final key in <String>[
-        dictionaryPackKey,
+        legacyDictionaryPackKey,
         starterPackKey,
         customDictionaryPackKey,
         myFavouritesPackKey,

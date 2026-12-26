@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LexiLearn Translator Runtime</title>
+<style>
+  html, body { margin: 0; padding: 0; background: #000; color: #888; font: 12px sans-serif; }
+</style>
+<script>
+  // Fail loudly to the Android host if this module graph cannot load, instead
+  // of leaving initialize()/translate() calls pending until their timeout.
+  (function () {
+    function reportFatal(message) {
+      try {
+        if (window.LexiHost && typeof window.LexiHost.postMessage === 'function') {
+          window.LexiHost.postMessage(JSON.stringify({
+            type: 'fatal',
+            error: String(message || 'Translator runtime failed to load')
+          }));
+        }
+      } catch (e) {
+        // Nothing else this page can do.
+      }
+    }
+
+    // Capture phase also catches resource load errors (e.g. a missing module
+    // script), which do not bubble.
+    window.addEventListener('error', function (event) {
+      var error = event && event.error;
+      var detail = (error && (error.stack || error.message)) ||
+        (event && event.message) ||
+        'Translator runtime script failed to load';
+      reportFatal(detail);
+    }, true);
+
+    window.addEventListener('unhandledrejection', function (event) {
+      var reason = event && event.reason;
+      var detail = (reason && (reason.stack || reason.message)) || reason ||
+        'Unhandled rejection in translator runtime';
+      reportFatal(detail);
+    });
+  })();
+</script>
+</head>
+<body>
+<script type="module" src="./app.js"></script>
+</body>
+</html>

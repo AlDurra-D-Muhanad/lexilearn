@@ -6,12 +6,12 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:lexilearn/app.dart';
 import 'package:lexilearn/data/database.dart';
 import 'package:lexilearn/data/vocab_repository.dart';
-import 'package:lexilearn/domain/dictionary_pack.dart';
 import 'package:lexilearn/domain/pack_codec.dart';
 import 'package:lexilearn/domain/vocab_pack.dart';
-import 'package:lexilearn/ui/dictionary/dictionary_controller.dart';
 import 'package:lexilearn/ui/link/external_link.dart';
 import 'package:lexilearn/ui/settings/app_settings_controller.dart';
+import 'package:lexilearn/ui/translation/translation_bundle_controller.dart';
+import 'package:lexilearn/domain/study_packs.dart';
 import 'package:provider/provider.dart';
 import 'package:provider/single_child_widget.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
@@ -624,7 +624,7 @@ Future<void> pumpShell(
   WidgetTester tester,
   VocabRepository repository, {
   int? wallpaperSeed,
-  DictionaryController? dictionary,
+  TranslationBundleController? translation,
 }) async {
   // The link seam is the **recording** launcher, not the real one. `LexiLearnApp`
   // defaults to `url_launcher`, which has no implementation under `flutter_test`
@@ -638,10 +638,10 @@ Future<void> pumpShell(
       // Null for every existing caller: the photograph is unseeded in every
       // test that is not photographing one.
       wallpaperSeed: wallpaperSeed,
-      // **The dictionary, when the test has one.** The app's own controller is
-      // an idle one, and a test that wants the dictionary's screens hands in
-      // a controller that already has its engine.
-      dictionary: dictionary,
+      // **The translation controller, when the test has one.** Null lets the
+      // app build its inert bundled-only stand-in, which is what every test
+      // that is not about translation wants.
+      translationBundles: translation,
     ),
   );
   // The shell's read, the destination's read, and anything either of them woke
@@ -753,23 +753,16 @@ Future<T> readOutsideFakeAsync<T>(
 List<SingleChildWidget> appSeamProviders({
   required AppSettingsController settings,
   OpenExternalUrl? openUrl,
-  DictionaryController? dictionary,
+  TranslationBundleController? translation,
 }) =>
     <SingleChildWidget>[
       ChangeNotifierProvider<AppSettingsController>.value(value: settings),
       Provider<OpenExternalUrl>.value(value: openUrl ?? _recordNothingLaunched),
-      // **The dictionary, the third seam.** `LexiLearnApp` installs it above
-      // the `MaterialApp`, and `HomeScreen` reads it to know whether the
-      // dictionary is ready and how far its copy has got. A stand-in that
-      // skipped it would throw on the read, which is the same loud failure
-      // the other two seams exist to prevent.
-      //
-      // An **idle** controller by default: no asset loader, no file system and
-      // no database factory, so `start()` returns at once and nothing is
-      // installed. A test that wants the dictionary passes one in.
-      ChangeNotifierProvider<DictionaryController>.value(
-        value: dictionary ?? DictionaryController.idle(),
-      ),
+      // **The translation controller, when a stand-in mounts Home.** Home
+      // watches the active bundle and the last translation; every other
+      // stand-in screen does not read it, so it is only provided when handed
+      // in.
+      if (translation != null) ChangeNotifierProvider<TranslationBundleController>.value(value: translation),
     ];
 
 /// A settings controller for a stand-in app, with a teardown that disposes it.

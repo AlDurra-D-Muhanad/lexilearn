@@ -1,10 +1,8 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:lexilearn/domain/dictionary_pack.dart';
 import 'package:lexilearn/domain/pack_codec.dart';
 import 'package:lexilearn/domain/vocab_entry.dart';
 import 'package:lexilearn/domain/vocab_pack.dart';
-import 'package:lexilearn/ui/dictionary/dictionary_controller.dart';
 import 'package:lexilearn/ui/flashcards/flashcards_screen.dart';
 import 'package:lexilearn/ui/home/home_screen.dart';
 import 'package:lexilearn/ui/more/more_screen.dart';
@@ -26,23 +24,6 @@ const VocabPack _imported = VocabPack(
     VocabEntry(id: 'hello-1', term: 'hello', translations: <String>['مرحبا']),
   ],
 );
-
-/// A dictionary controller that a test can flip to ready after the shell has
-/// already mounted — the same notification the real installer sends when the
-/// copy lands, without a 26 MB bundle or a device file system.
-class _LateDictionary extends DictionaryController {
-  _LateDictionary() : super();
-
-  bool _ready = false;
-
-  @override
-  bool get isReady => _ready;
-
-  void becomeReady() {
-    _ready = true;
-    notifyListeners();
-  }
-}
 
 /// One bottom-bar destination: the screen the bar must land on, the Arabic
 /// label it draws, and the icon the bar declares for it.
@@ -144,7 +125,14 @@ void main() {
     // is there without a read of its own.
     expect(find.byType(HomeScreen), findsOneWidget);
     expect(find.text('الرئيسية'), findsWidgets);
-    expect(find.text('English to Arabic'), findsWidgets);
+    // Home shows the active translation bundle's label, not the study pack's
+    // name; the study pack key is still threaded to Home for the word-of-the-day
+    // card and the grid.
+    expect(find.text('AR<==>EN'), findsOneWidget);
+    expect(
+      tester.widget<HomeScreen>(find.byType(HomeScreen)).packKey,
+      'en_ar',
+    );
     expect(find.text('en_ar'), findsNothing,
         reason: 'a pack key is an identifier and must not reach the user');
 
@@ -258,14 +246,12 @@ void main() {
 
   testWidgets(
       'deleting the last pack clears the shell without claiming the user '
-      'chose, so the dictionary can still take over', (tester) async {
+      'chose a pack', (tester) async {
     await readOutsideFakeAsync(tester, () async {
       await harness.repository.deletePack('en_ar');
       await harness.repository.importPack(PackCodec.encodePack(_imported));
     });
-    final dictionary = _LateDictionary();
-    addTearDown(dictionary.dispose);
-    await pumpShell(tester, harness.repository, dictionary: dictionary);
+    await _pumpShell(tester, harness);
 
     await openSettings(tester);
     final inSettings = find.byType(SettingsScreen);
@@ -284,19 +270,13 @@ void main() {
       findsNothing,
     );
 
-    // The dictionary's copy finishes while the app is scoped to nothing.
-    dictionary.becomeReady();
-    await tester.pumpAndSettle();
-    await settleDatabase(tester);
-
     await closeSettings(tester);
-    expect(tester.widget<MoreScreen>(find.byType(MoreScreen)).packKey,
-        dictionaryPackKey,
+    expect(tester.widget<MoreScreen>(find.byType(MoreScreen)).packKey, '',
         reason: 'clearing the last pack is not a user pack choice');
     await _openDestination(tester, barDestinationIcon(Icons.check_box_outlined));
     expect(
       tester.widget<QuizSetupScreen>(find.byType(QuizSetupScreen)).packKey,
-      dictionaryPackKey,
+      '',
     );
   });
 

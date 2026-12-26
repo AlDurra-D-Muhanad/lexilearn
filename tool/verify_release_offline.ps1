@@ -1,7 +1,8 @@
 <#
 .SYNOPSIS
-  The release gate for docs/engineering-standards.md section 12: offline is a
-  legal claim, not a feature description.
+  The release gate for docs/engineering-standards.md section 12: starting with
+  the offline translator, the only permission in the shipped manifest is
+  INTERNET, and it exists for one job - downloading optional language bundles.
 
   Builds the arm64 release APK, then verifies the MERGED AndroidManifest.xml
   inside it -- not the source manifest, which is not what ships -- and reports
@@ -9,11 +10,30 @@
 
   Two INDEPENDENT measurements, both of which must pass:
     1. aapt2 dump permissions   -- authoritative, parsed from the binary AXML
-    2. a raw byte scan          -- the permission names as UTF-16LE in the
-                                   AXML string pool, found without aapt2 at all
+    2. a raw byte scan          -- reads the DEFLATED `AndroidManifest.xml`
+                                   entry out of the APK zip, then searches the
+                                   decompressed bytes for the permission names
+                                   as UTF-16LE, without aapt2 or an AXML parser
 
   A single parser can be wrong in a way that agrees with itself. These two
   cannot agree by accident, and the second one needs no SDK.
+
+  **The manifest is deflated in a release APK**, so a scan of the whole APK file
+  for the permission strings would only ever prove they are absent from the
+  compressed bytes -- it could not find even a permission that is present. The
+  scan therefore inflates `AndroidManifest.xml` itself and searches that. It
+  asserts both directions: `INTERNET` MUST be found, and the forbidden names
+  MUST NOT be.
+
+  What "allowed" means as of 2.2.0:
+    * android.permission.INTERNET is REQUIRED. It is used only to download
+      opt-in language bundles chosen by the user (the Arabic pair is bundled
+      and translates fully offline).
+    * com.lexilearn.lexilearn.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION is the
+      signature-level permission AndroidX Core adds to every app. It grants
+      nothing outside the app.
+    * Everything else is UNEXPECTED and fails the gate. In particular
+      ACCESS_NETWORK_STATE and the storage permissions never appear.
 
 .EXAMPLE
   powershell -ExecutionPolicy Bypass -File tool\verify_release_offline.ps1
@@ -23,8 +43,10 @@
 param(
   # Verify an existing APK instead of building one.
   [string]$ApkPath = '',
-  # Size budget for the arm64 release APK, in megabytes.
-  [double]$BudgetMB = 35.0,
+  # Size budget for the arm64 release APK, in megabytes (decimal). Raised from
+  # 35 MB for the bundled Arabic pair: ~69 MiB of Bergamot model files plus
+  # ~5 MiB of WASM/JS runtime, on top of the ~31 MiB app baseline.
+  [double]$BudgetMB = 120.0,
   # Skip the build even when no -ApkPath is given.
   [switch]$SkipBuild
 )
@@ -34,13 +56,21 @@ $repoRoot = Split-Path -Parent $PSScriptRoot
 Push-Location $repoRoot
 
 # ---------------------------------------------------------------- permissions
-# The four that must never appear in a release manifest. INTERNET and
-# ACCESS_NETWORK_STATE are the ones that would make "offline" false;
-# the two storage ones would make the app reach outside its own sandbox.
-$forbidden = @(
+# The exact permission set the merged release manifest is allowed to carry.
+$allowed = @(
   'android.permission.INTERNET',
+  'com.lexilearn.lexilearn.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION'
+)
+# Required: the bundle downloader cannot work without it.
+$required = @(
+  'android.permission.INTERNET'
+)
+# The ones that would make the app reach outside its own sandbox (storage) or
+# observe connectivity behind the user's back (ACCESS_NETWORK_STATE). Never.
+$forbidden = @(
   'android.permission.ACCESS_NETWORK_STATE',
   'android.permission.READ_EXTERNAL_STORAGE',
+  'android.permission.WRITE_EXTERNAL_STORAGE',
   'android.permission.MANAGE_EXTERNAL_STORAGE'
 )
 
@@ -107,12 +137,21 @@ if ($aapt2) {
   Write-Host "check 1    : aapt2 dump permissions  ($aapt2)" -ForegroundColor Cyan
   $aaptPerms = Get-Aapt2Permissions $apk $aapt2
   if ($aaptPerms.Count -eq 0) {
-    Write-Host "             no uses-permission at all" -ForegroundColor Green
+    Write-Host "             no uses-permission at all" -ForegroundColor Yellow
   } else {
-    foreach ($p in ($aaptPerms | Sort-Object -Unique)) { Write-Host "             $p" }
+    foreach ($p in ($aaptPerms | Sort-Object -Unique)) {
+      $tag = if ($allowed -contains $p) { 'allowed' } else { 'UNEXPECTED' }
+      Write-Host "             $p  [$tag]"
+    }
+  }
+  foreach ($r in $required) {
+    if ($aaptPerms -notcontains $r) { $failures += "aapt2 does not report required $r" }
+  }
+  foreach ($p in ($aaptPerms | Sort-Object -Unique)) {
+    if ($allowed -notcontains $p) { $failures += "aapt2 reports unexpected permission $p" }
   }
   foreach ($f in $forbidden) {
-    if ($aaptPerms -contains $f) { $failures += "aapt2 reports $f" }
+    if ($aaptPerms -contains $f) { $failures += "aapt2 reports forbidden $f" }
   }
 } else {
   Write-Host "check 1    : aapt2 NOT FOUND -- falling back to the byte scan alone" -ForegroundColor Yellow
@@ -120,11 +159,30 @@ if ($aapt2) {
 }
 
 # --------------------------------------- check 2: raw byte scan (independent of aapt2)
-Write-Host "check 2    : raw UTF-16LE byte scan of the APK" -ForegroundColor Cyan
-$bytes = [System.IO.File]::ReadAllBytes($apk)
-# The scan is the same byte-by-byte search as before, compiled so a 30 MB APK
-# takes milliseconds instead of the PowerShell interpreter's minutes. It still
-# reads the raw APK bytes with no aapt2 and no AXML parser.
+Write-Host "check 2    : raw UTF-16LE byte scan of the decompressed AndroidManifest.xml" -ForegroundColor Cyan
+# The manifest is stored DEFLATED in a release APK: scanning the APK file bytes
+# directly would walk 70 MB of compressed data and could never see a permission
+# string that is present. Inflate the entry first, then scan its raw bytes.
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$zip = [System.IO.Compression.ZipFile]::OpenRead($apk)
+try {
+  $entry = $zip.GetEntry('AndroidManifest.xml')
+  if ($null -eq $entry) { throw "AndroidManifest.xml is absent from the APK zip entry list" }
+  $entryStream = $entry.Open()
+  try {
+    $manifestBytes = New-Object System.IO.MemoryStream
+    $entryStream.CopyTo($manifestBytes)
+    $bytes = $manifestBytes.ToArray()
+  } finally {
+    $entryStream.Dispose()
+  }
+} finally {
+  $zip.Dispose()
+}
+Write-Host "             inflated AndroidManifest.xml: $($bytes.Length) bytes"
+# The scan is the same byte-by-byte UTF-16LE search as before, compiled so it
+# runs in milliseconds instead of the PowerShell interpreter's seconds. It
+# reads raw bytes with no aapt2 and no AXML parser.
 if (-not ('LexiLearn.ReleaseByteScan' -as [type])) {
   Add-Type -TypeDefinition @'
 using System;
@@ -150,25 +208,34 @@ $found2 = @()
 foreach ($f in $forbidden) {
   if ([LexiLearn.ReleaseByteScan]::ContainsUtf16Le($bytes, $f)) { $found2 += $f }
 }
+$internetInBytes = [LexiLearn.ReleaseByteScan]::ContainsUtf16Le($bytes, 'android.permission.INTERNET')
 if ($found2.Count -eq 0) {
-  Write-Host "             none of the four appear anywhere in the artefact" -ForegroundColor Green
+  Write-Host "             none of the forbidden permissions appear in the manifest" -ForegroundColor Green
 } else {
   foreach ($f in $found2) { Write-Host "             FOUND $f" -ForegroundColor Red }
   $failures += "byte scan found $($found2 -join ', ')"
+}
+if ($internetInBytes) {
+  Write-Host "             android.permission.INTERNET present" -ForegroundColor Green
+} else {
+  Write-Host "             android.permission.INTERNET not found in the manifest" -ForegroundColor Red
+  $failures += "byte scan did not find android.permission.INTERNET"
 }
 
 Write-Host ""
 if (($size/1e6) -gt $BudgetMB) { $failures += "APK is $([math]::Round(($size/1e6)-$BudgetMB,2)) MB over the $BudgetMB MB budget" }
 
 if ($failures.Count -gt 0) {
-  Write-Host "OFFLINE GATE FAILED" -ForegroundColor Red
+  Write-Host "RELEASE GATE FAILED" -ForegroundColor Red
   foreach ($f in $failures) { Write-Host "  - $f" -ForegroundColor Red }
   Pop-Location
   exit 1
 }
 
-Write-Host "OFFLINE GATE PASSED" -ForegroundColor Green
-Write-Host "  the merged release manifest carries none of the four forbidden permissions,"
-Write-Host "  confirmed by two independent measurements."
+Write-Host "RELEASE GATE PASSED" -ForegroundColor Green
+Write-Host "  the merged release manifest carries INTERNET (bundle downloads) plus only"
+Write-Host "  AndroidX's signature-level receiver permission, and no other permission,"
+Write-Host "  confirmed by two independent measurements (aapt2 + UTF-16LE scan of the"
+Write-Host "  inflated manifest)."
 Pop-Location
 exit 0

@@ -355,6 +355,56 @@ class AppColors {
   /// shape — the photograph full-bleed, the ramp, the shadow — so the text is
   /// still on the photograph and still needs this ink.
   static const Color onPhoto = Color(0xFFFFFFFF);
+
+  // ---------------------------------------------------------------------------
+  // The app-info card — the reference's dark navy panel, in both modes.
+  // ---------------------------------------------------------------------------
+
+  /// **The app-info card's fill: `#132241`, the same in both modes.**
+  ///
+  /// Sampled off `photo_2026-12-26_15-47-49.jpg`, where the whole card interior
+  /// reads `#132241` (the mode over 9,211 samples, top to foot). **One value in
+  /// both modes**, like the brand gold: the reference draws a dark navy panel
+  /// whether the page around it is dark or light, so the inks below are the
+  /// card's own and never `textDark` / `textSecondaryDark`, which follow the
+  /// page brightness.
+  static const Color infoCardNavy = Color(0xFF132241);
+
+  /// **The icon tile's fill on the info card: `#2C2B29`.**
+  ///
+  /// Sampled off the reference's three tiles (`#2C2B29` is the mode in each):
+  /// a dark warm grey, not the navy of the card, so the gold glyph on it reads
+  /// as a coin set into the panel.
+  static const Color infoIconTile = Color(0xFF2C2B29);
+
+  /// **The icon tile's outline: the brand gold at 35 %.**
+  ///
+  /// The reference frames each warm tile with a hairline dimmer than [goldEdge]
+  /// (the active tab's 70 % ring). At 35 % over [infoCardNavy] the composite is
+  /// a quiet warm edge that outlines the tile without competing with the full
+  /// [gold] glyph inside it.
+  static const Color infoIconTileBorder = Color(0x59F3AC43);
+
+  /// **The value ink on the info card: `#F4F6FA`, an off-white.**
+  ///
+  /// The reference's values read near-white (`#FBFFFF` at the glyph cores after
+  /// JPEG ringing). Measured against [infoCardNavy]: **14.56 : 1**.
+  static const Color infoValueInk = Color(0xFFF4F6FA);
+
+  /// **The label ink on the info card: `#92A1C0`, a muted blue-grey.**
+  ///
+  /// Sampled off the reference's labels (`#92A1C0` at the brightest glyph
+  /// pixels, `#808FAE`–`#8493B2` along the strokes). Measured against
+  /// [infoCardNavy]: **6.06 : 1** — clears AA while staying quieter than the
+  /// value beside it.
+  static const Color infoLabelInk = Color(0xFF92A1C0);
+
+  /// **The hairline between info-card rows: `#253453`.**
+  ///
+  /// Sampled off the reference's row dividers (`#2D3C5B` at the centre row,
+  /// `#253453` across the body): one step lighter and bluer than
+  /// [infoCardNavy], which is all a hairline on the card needs to be.
+  static const Color infoHairline = Color(0xFF253453);
 }
 
 /// The brand's gradients.

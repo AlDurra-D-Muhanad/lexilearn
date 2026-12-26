@@ -5,7 +5,7 @@ import 'package:lexilearn/data/database.dart';
 import 'package:lexilearn/data/favorite_dao.dart';
 import 'package:lexilearn/data/pack_dao.dart';
 import 'package:lexilearn/data/vocab_repository.dart';
-import 'package:lexilearn/domain/dictionary_pack.dart';
+import 'package:lexilearn/domain/study_packs.dart';
 import 'package:lexilearn/domain/pack_codec.dart';
 import 'package:lexilearn/domain/vocab_entry.dart';
 import 'package:lexilearn/domain/vocab_pack.dart';
@@ -24,9 +24,6 @@ const VocabPack _starter = VocabPack(
   ],
 );
 
-/// The dictionary's own headword id, in the namespace the dictionary uses.
-const String _dictionaryChildId = 'dict:child';
-
 /// **THE FATAL DEFECT, and the test that pins it.**
 ///
 /// The user reported: «كلما اخرج من التطبيق تمسح حزمة المفضلة كليا» — every
@@ -36,9 +33,10 @@ const String _dictionaryChildId = 'dict:child';
 /// written with `ConflictAlgorithm.replace`, and **`INSERT OR REPLACE` is a
 /// DELETE followed by an INSERT**. The delete fired
 /// `favorites.pack_key`'s `ON DELETE CASCADE`, so every favourite filed under
-/// that pack key went with it. The dictionary's row is rewritten on **every
-/// launch** (`main()` → `ensureDictionaryPack` → `PackDao.insertPackRow`), so
-/// every time the user opened the app their saved words were gone.
+/// that pack key went with it. Before it was retired, the dictionary's row was
+/// rewritten on **every launch** (`main()` → `ensureDictionaryPack` →
+/// `PackDao.insertPackRow`), so every time the user opened the app their saved
+/// words were gone.
 ///
 /// **A restart here is a real restart.** `:memory:` cannot express it — a
 /// second database at the same `:memory:` path is a *different, empty*
@@ -85,46 +83,8 @@ void main() {
     final repository = VocabRepository(database: db);
     // **The app's launch path, in the order `main()` runs it.**
     await repository.seedBundledPack(PackCodec.encodePack(_starter));
-    await repository.ensureDictionaryPack();
     return repository;
   }
-
-  test(
-      'a favourite survives the app being closed and opened again — '
-      'the dictionary pack', () async {
-    // --- the first session ---
-    final before = await launch();
-    await before.setFavorite(
-      packKey: dictionaryPackKey,
-      entryId: _dictionaryChildId,
-      isFavorite: true,
-    );
-    expect(
-      await before.isFavorite(
-        packKey: dictionaryPackKey,
-        entryId: _dictionaryChildId,
-      ),
-      isTrue,
-      reason: 'the favourite was saved before the app was closed',
-    );
-
-    // --- the restart: the database is closed and a brand-new one is opened ---
-    await before.close();
-
-    final after = await launch();
-
-    expect(
-      await after.isFavorite(
-        packKey: dictionaryPackKey,
-        entryId: _dictionaryChildId,
-      ),
-      isTrue,
-      reason: 'the favourite was still there when the app was closed, and the '
-          'app writes the dictionary pack row on every launch — writing that '
-          'row must not delete the words the user saved',
-    );
-    await after.close();
-  });
 
   test(
       'a favourite survives the app being closed and opened again — '
@@ -166,11 +126,11 @@ void main() {
 
     Future<void> writeRow() => dao.insertPackRow(
           PackSummary(
-            packKey: dictionaryPackKey,
-            title: dictionaryPackTitle,
+            packKey: starterPackKey,
+            title: starterPackTitle,
             sourceLanguage: 'en',
             targetLanguage: 'ar',
-            entryCount: 31600,
+            entryCount: 2,
             isBundled: true,
             importedAt: DateTime.utc(2026, 10, 14, 12),
           ),
@@ -178,15 +138,15 @@ void main() {
 
     await writeRow();
     await favourites.toggle(
-      packKey: dictionaryPackKey,
-      entryId: _dictionaryChildId,
+      packKey: starterPackKey,
+      entryId: 'child-1',
       isFavorite: true,
     );
     await writeRow();
 
     expect(
-      await favourites.favoritesIn(dictionaryPackKey),
-      <String>{_dictionaryChildId},
+      await favourites.favoritesIn(starterPackKey),
+      <String>{'child-1'},
       reason: 'rewriting a pack row must not delete the favourites filed '
           'under it — that is what the cascade did, and it is the fatal '
           'defect',

@@ -233,10 +233,11 @@ class PackDao {
   /// **`INSERT OR REPLACE` is a DELETE followed by an INSERT**, and the DELETE
   /// fires `favorites.pack_key`'s `ON DELETE CASCADE`. Every favourite filed
   /// under this pack key therefore disappeared the moment the pack's row was
-  /// rewritten — and the pack's row **is** rewritten on every launch:
-  /// `VocabRepository.ensureDictionaryPack` writes the dictionary's row through
-  /// this method, and `main()` calls it on every start. So every time the user
-  /// left the app and came back, the favourites were gone.
+  /// rewritten — and before the dictionary pack was retired, its row was
+  /// rewritten on every launch through this method:
+  /// `VocabRepository.ensureDictionaryPack` was called by `main()` on every
+  /// start. So every time the user left the app and came back, the favourites
+  /// were gone.
   ///
   /// That is the user's own report: «كلما اخرج من التطبيق تمسح حزمة المفضلة
   /// كليا» — every time I leave the app, the favourites pack is wiped entirely.
@@ -280,24 +281,24 @@ class PackDao {
 
   /// Inserts or replaces the pack's own row, with **no entries**.
   ///
-  /// **A separate method, and not `insertPack` with an empty list.** The
-  /// dictionary is a pack whose words live in a read-only file of their own
-  /// and not in this table — it is reference data, and a backup must never
-  /// carry 25 MB of it. So it needs a row (the `favorites` table's foreign key
-  /// points at `packs(pack_key)`) and no entries.
-  ///
-  /// The row carries the dictionary's **real** size, so the pack list can say
-  /// how many words there are without reading them.
+  /// **A separate method, and not `insertPack` with an empty list.** Some
+  /// callers need to write a pack's row without writing entries: the user's
+  /// custom dictionary updates its row one word at a time, and the retired
+  /// dictionary's row was written this way on every launch. The row still
+  /// needs to exist because the `favorites` table's foreign key points at
+  /// `packs(pack_key)`.
   ///
   /// **The row is written by [_writePackRow], and that is the whole point of
-  /// this method.** It is called on **every launch** — `main()` calls
-  /// `VocabRepository.ensureDictionaryPack`, which calls this — so whatever it
-  /// does to the row happens every time the user opens the app. Writing it
-  /// with `ConflictAlgorithm.replace` deleted it, and the delete took the
+  /// this method.** Before the dictionary pack was retired, its row was
+  /// rewritten on **every launch** — `main()` called
+  /// `VocabRepository.ensureDictionaryPack`, which called this — so whatever
+  /// it did to the row happened every time the user opened the app. Writing
+  /// it with `ConflictAlgorithm.replace` deleted it, and the delete took the
   /// dictionary's **favourites** with it through `favorites.pack_key`'s
   /// `ON DELETE CASCADE`: the user's own saved words, wiped on every start.
   /// The user's report, verbatim: «كلما اخرج من التطبيق تمسح حزمة المفضلة
-  /// كليا».
+  /// كليا». That history is still why this path never replaces: the row that
+  /// `favorites` cascades from is updated in place.
   Future<void> insertPackRow(
     PackSummary summary, {
     DatabaseExecutor? executor,

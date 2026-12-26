@@ -1,7 +1,7 @@
 import 'dart:convert';
 
 import 'backup_document.dart';
-import 'dictionary_pack.dart';
+import 'legacy_dictionary.dart';
 import 'my_favourites_pack.dart';
 import 'pack_codec.dart';
 import 'quiz_session_result.dart';
@@ -114,11 +114,11 @@ class BackupCodec {
             'This file claims the reserved pack id "my_favourites", which belongs '
             'to "My favourites" and cannot be imported.');
       }
-      if (pack.packId == dictionaryPackKey) {
+      if (pack.packId == legacyDictionaryPackKey) {
         throw const PackDecodeException(
             'This backup claims the reserved pack id "dictionary_en_ar", which '
-            'belongs to the built-in dictionary. The dictionary is reference '
-            'data and is never carried in a backup.');
+            'belonged to the retired built-in dictionary and cannot be '
+            'imported.');
       }
       if (!seenPackIds.add(pack.packId)) {
         throw PackDecodeException(
@@ -131,18 +131,24 @@ class BackupCodec {
     final progress = <WordProgress>[
       for (var index = 0; index < rawProgress.length; index++)
         _progressFromJson(_object(rawProgress[index], 'Progress row #${index + 1}')),
-    ];
+    ].where((WordProgress row) => row.packKey != legacyDictionaryPackKey).toList();
     final rawSessions = _list(document, 'sessions');
     final sessions = <QuizSessionResult>[
       for (var index = 0; index < rawSessions.length; index++)
         _sessionFromJson(_object(rawSessions[index], 'Session row #${index + 1}')),
-    ];
+    ]
+        .where((QuizSessionResult session) =>
+            session.packKey != legacyDictionaryPackKey)
+        .toList();
     final rawFavorites = _list(document, 'favorites');
     final favorites = <BackupFavorite>[
       for (var index = 0; index < rawFavorites.length; index++)
         _favoriteFromJson(
             _object(rawFavorites[index], 'Saved word #${index + 1}')),
-    ];
+    ]
+        .where((BackupFavorite favorite) =>
+            favorite.packKey != legacyDictionaryPackKey)
+        .toList();
     final settings = _settingsFromJson(document['settings']);
     _checkFavoritesResolve(packs, favorites);
     _checkProgressResolve(packs, progress);
@@ -287,12 +293,11 @@ class BackupCodec {
   /// word it names; dropping it would destroy a curation for a pack whose entries
   /// could come back.
   ///
-  /// **The dictionary pack is the one exception, and it is not an oversight.**
-  /// The dictionary is reference data: it is not carried in the backup — 25 MB
-  /// of it must never reach a file the user emails to themselves — but its **row**
-  /// survives a restore, because the row is what the `favorites` foreign key
-  /// points at. A saved dictionary word is the user's data and it is in the
-  /// backup; the words it names are not.
+  /// **A retired dictionary row is not an exception.** Backups exported by
+  /// version 2.1.0 and earlier can still carry saved words filed under
+  /// `dictionary_en_ar`; those rows are dropped while the document is decoded
+  /// (the dictionary they referred to no longer exists), so the rest of an old
+  /// backup still restores.
   static void _checkFavoritesResolve(
     List<VocabPack> packs,
     List<BackupFavorite> favorites,
@@ -301,7 +306,6 @@ class BackupCodec {
     final packIds = <String>{for (final pack in packs) pack.packId};
     for (final favorite in favorites) {
       if (packIds.contains(favorite.packKey)) continue;
-      if (favorite.packKey == dictionaryPackKey) continue;
       // The **first** offender, named specifically: a user with a 300-word file
       // needs to know which line to fix, not that favourites are involved.
       throw PackDecodeException(
@@ -328,14 +332,13 @@ class BackupCodec {
     return value;
   }
 
-  /// **Progress must name a pack this file carries (or the dictionary), for
-  /// the same reason the favourites check above exists.** A row filed under a
-  /// pack the document never names used to decode cleanly and restore as an
-  /// orphan: harmless at best, a record of work done in a pack that is not on
-  /// the phone at worst. The dictionary is allowed because its row survives a
-  /// restore and its progress is real user data; `my_favourites` is not, because
-  /// answers given through the derived pack are filed under the source pack and
-  /// a row under that key can only be a duplicate left by an older build.
+  /// **Progress must name a pack this file carries**, for the same reason the
+  /// favourites check above exists. A row filed under a pack the document never
+  /// names used to decode cleanly and restore as an orphan. Legacy dictionary
+  /// rows are dropped during decoding, before this check runs; `my_favourites`
+  /// is refused because answers given through the derived pack are filed under
+  /// the source pack and a row under that key can only be a duplicate left by
+  /// an older build.
   static void _checkProgressResolve(
     List<VocabPack> packs,
     List<WordProgress> progress,
@@ -344,7 +347,6 @@ class BackupCodec {
     final packIds = <String>{for (final pack in packs) pack.packId};
     for (final row in progress) {
       if (packIds.contains(row.packKey)) continue;
-      if (row.packKey == dictionaryPackKey) continue;
       throw PackDecodeException(_packIdsMessage('progress', row.packKey));
     }
   }
@@ -364,7 +366,6 @@ class BackupCodec {
     final packIds = <String>{for (final pack in packs) pack.packId};
     for (final session in sessions) {
       if (packIds.contains(session.packKey)) continue;
-      if (session.packKey == dictionaryPackKey) continue;
       if (session.packKey == myFavouritesPackKey) continue;
       throw PackDecodeException(_packIdsMessage('sessions', session.packKey));
     }

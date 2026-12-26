@@ -58,18 +58,21 @@
 
   ## THE DISTINCT-COLOUR BASELINE — the one signal that does exist
 
-  Every image is compared against a recorded count of its distinct colours, and
-  a mismatch fails. The thirty-one committed images have thirty-one different
-  counts — 772 / 1203 / 1243 / 177 / 190 / 361 / 373 / 569 / 667, then the six
-  quiz images at 233 / 266 / 781 / 785 / 1145 / 1090, and the twenty this
-  project has added since — so the favourites bytes written over
-  `word_detail_user_shot_light.png` reported 177 where the honest value is
+  Every committed image has its own recorded count of distinct colours and its
+  own recorded dominant-colour pixel count (in `$ExpectedColourCount` and
+  `$ExpectedDominantCount` below), and a mismatch on either fails. This is how
+  a stale or swapped reference image is caught: the earlier round's dictionary
+  images were retired in 2.2.0, and the full list is now the thirty-five
+  reference images the app ships.
+
+  Example from an earlier round: the favourites bytes written over
+  `word_detail_user_shot_light.png` reported 177 where the honest value was
   361.
 
   **This does not close the gap above, and it is not an identity oracle.** What it
   adds, precisely:
 
-    * it catches a swapped or stale image **whose colour histogram differs**;
+    * **it catches a swapped or stale image with a different colour histogram**;
 
     * it gives a second, independent signal that an image was rewritten without a
       regeneration, complementing the git staleness proxy below — which only
@@ -78,23 +81,22 @@
   What it does **not** add:
 
     * it cannot say *which* image the bytes belong to;
-    * **two images sharing a count would both pass — and two of this round's
-      do.** `dictionary_word_user_shot_light.png` and
-      `attribution_screen_user_shot_light.png` both have 191 distinct colours,
+    * **two images sharing a count would both pass — and in one earlier round
+      two of them did.** Two dictionary-era images shared 191 distinct colours,
       and the bytes of one written over the other **passed the census**:
       measured, with the write verified by SHA-256 before and after. That is
-      why the census now checks a **second** statistic — the pixel count of the
-      image's most common colour — and why the pair of numbers is unique for
-      all thirty-one images. See `$ExpectedDominantCount` below.
+      why the census also checks a **second** statistic — the pixel count of the
+      image's most common colour — making a collision on both much less likely.
+      See `$ExpectedDominantCount` below.
     * **it is rasteriser-dependent, so it also fires on a legitimate
       regeneration** on another platform. When you regenerate on purpose, update
       `$ExpectedColourCount` **and** `$ExpectedDominantCount` from the
       `distinct colours` and `dominant` lines this run prints — that is the
       intended maintenance, not a defect to route around.
 
-  Dimensions carry no signal (all thirty-one are 1080x2340) and mtime is
-  unimplementable (git does not track it, and `--update-goldens` writes all
-  thirty-one within a few milliseconds of each other).
+  Dimensions carry no signal (all reference images are 1080x2340) and mtime is
+  unimplementable (git does not track it, and `--update-goldens` writes them all
+  within a few milliseconds of each other).
 
   ## THE SET-EQUALITY GUARD
 
@@ -229,17 +231,8 @@ param(
     # produced the four gaps above.
     'test/goldens/goldens/app_info_screen_user_shot_light.png',
     'test/goldens/goldens/app_info_screen_user_shot_dark.png',
-    # The dictionary's own three screens, added with the application layer that
-    # built them. **A screen this tool does not read is a screen nothing
-    # checks**, and the dictionary's search, its word screen and its
-    # attribution screen are three new surfaces with their own colours: the
-    # attribution screen names a licence and three upstream sources in Latin
-    # runs, and the word screen lays out Arabic at a size the artwork never
-    # specified.
-    'test/goldens/goldens/dictionary_search_user_shot_light.png',
-    'test/goldens/goldens/dictionary_search_user_shot_dark.png',
-    'test/goldens/goldens/dictionary_word_user_shot_light.png',
-    'test/goldens/goldens/dictionary_word_user_shot_dark.png',
+    # The attribution screen: the licences and sources for the translation
+    # runtime and the language models the user chooses to download.
     'test/goldens/goldens/attribution_screen_user_shot_light.png',
     'test/goldens/goldens/attribution_screen_user_shot_dark.png',
     # The user's own dictionary: the landing screen, the add form and the word
@@ -266,14 +259,13 @@ $root = Split-Path -Parent $PSScriptRoot
 #
 # The one cheap signal that exists against a swapped image. **The committed
 # images all have different counts**, so a file replaced with another file's
-# bytes reports a count that belongs to some other image:
+# bytes reports a count that belongs to some other image.
 #
-#   772 / 1203 / 1243 / 177 / 190 / 361 / 373 / 569 / 667        (the first nine)
-#   233 / 266 / 781 / 785 / 1145 / 1090                          (the six quiz)
-#
-# and doctoring `word_detail_user_shot_light.png` with the favourites bytes
-# reported **177 where the honest value is 361**. The script already computes
-# this number to print it, so comparing it costs one line.
+# Historically the first nine images had counts 772 / 1203 / 1243 / 177 / 190 /
+# 361 / 373 / 569 / 667, the six quiz images 233 / 266 / 781 / 785 / 1145 /
+# 1090, and doctoring `word_detail_user_shot_light.png` with the favourites
+# bytes reported **177 where the honest value was 361**. The table below is now
+# the live baseline for every committed image, regenerated with the UI.
 #
 # **WHAT THIS IS NOT, and the limits are load-bearing:**
 #
@@ -287,37 +279,33 @@ $root = Split-Path -Parent $PSScriptRoot
 #     `distinct colours` line the run prints.
 #   * It does **not** close the gap named above. No pixel property distinguishes
 #     one screen's render from another's in general; this catches the cases where
-#     the colour histograms happen to differ, which is all fifteen of them now.
-#   * **Dimensions carry no signal** - all nine are 1080x2340 - and **mtime is
-#     unimplementable**: git does not track it, and all nine files are written
+#     the colour histograms happen to differ.
+#   * **Dimensions carry no signal** - every image is 1080x2340 - and **mtime is
+#     unimplementable**: git does not track it, and all files are written
 #     within a few milliseconds of each other by `--update-goldens`.
 #
 # Measured independently rather than read out of this script: a plain
 # `HashSet[string]` sweep over each committed PNG returns exactly these numbers.
 $ExpectedColourCount = [ordered]@{
-  'test/goldens/goldens/app_info_screen_user_shot_dark.png'                 = 962
-  'test/goldens/goldens/app_info_screen_user_shot_light.png'                = 760
-  'test/goldens/goldens/attribution_screen_user_shot_dark.png'              = 214
-  'test/goldens/goldens/attribution_screen_user_shot_light.png'             = 177
+  'test/goldens/goldens/app_info_screen_user_shot_dark.png'                 = 1246
+  'test/goldens/goldens/app_info_screen_user_shot_light.png'                = 1284
+  'test/goldens/goldens/attribution_screen_user_shot_dark.png'              = 292
+  'test/goldens/goldens/attribution_screen_user_shot_light.png'             = 211
   'test/goldens/goldens/custom_dictionary_screen_user_shot_dark.png'        = 845
   'test/goldens/goldens/custom_dictionary_screen_user_shot_light.png'       = 414
   'test/goldens/goldens/add_custom_word_screen_user_shot_dark.png'          = 792
   'test/goldens/goldens/add_custom_word_screen_user_shot_light.png'         = 484
   'test/goldens/goldens/custom_words_screen_user_shot_dark.png'             = 741
   'test/goldens/goldens/custom_words_screen_user_shot_light.png'            = 480
-  'test/goldens/goldens/dictionary_search_user_shot_dark.png'         = 1384
-  'test/goldens/goldens/dictionary_search_user_shot_light.png'        = 842
-  'test/goldens/goldens/dictionary_word_user_shot_dark.png'                 = 216
-  'test/goldens/goldens/dictionary_word_user_shot_light.png'                = 175
   'test/goldens/goldens/favorites_screen_user_shot_dark.png'                = 204
   'test/goldens/goldens/favorites_screen_user_shot_light.png'               = 161
   'test/goldens/goldens/flashcards_screen_user_shot_dark.png'         = 71687
   'test/goldens/goldens/flashcards_screen_user_shot_light.png'        = 70323
-  'test/goldens/goldens/home_screen_user_shot_dark.png'               = 39965
-  'test/goldens/goldens/home_screen_user_shot_light.png'              = 16072
-  'test/goldens/goldens/home_shell_user_shot.png'                     = 2852
-  'test/goldens/goldens/more_screen_favourites_user_shot_dark.png'    = 641
-  'test/goldens/goldens/more_screen_favourites_user_shot_light.png'   = 490
+  'test/goldens/goldens/home_screen_user_shot_dark.png'               = 39966
+  'test/goldens/goldens/home_screen_user_shot_light.png'              = 16206
+  'test/goldens/goldens/home_shell_user_shot.png'                     = 2922
+  'test/goldens/goldens/more_screen_favourites_user_shot_dark.png'    = 648
+  'test/goldens/goldens/more_screen_favourites_user_shot_light.png'   = 497
   'test/goldens/goldens/more_screen_user_shot_dark.png'               = 1017
   'test/goldens/goldens/more_screen_user_shot_light.png'              = 687
   'test/goldens/goldens/quiz_result_screen_user_shot_dark.png'              = 722
@@ -332,8 +320,8 @@ $ExpectedColourCount = [ordered]@{
   'test/goldens/goldens/quiz_setup_screen_user_shot_light.png'        = 578
   'test/goldens/goldens/stats_screen_user_shot_dark.png'                    = 1246
   'test/goldens/goldens/stats_screen_user_shot_light.png'                   = 1195
-  'test/goldens/goldens/word_detail_user_shot_dark.png'                     = 518
-  'test/goldens/goldens/word_detail_user_shot_light.png'                    = 350
+  'test/goldens/goldens/word_detail_user_shot_dark.png'                     = 506
+  'test/goldens/goldens/word_detail_user_shot_light.png'                    = 334
 }
 
 # --- the dominant-colour baseline ------------------------------------------------
@@ -341,57 +329,40 @@ $ExpectedColourCount = [ordered]@{
 # **A second, independent statistic, and the reason it exists is measured.**
 #
 # The distinct-colour count alone is **not** enough to catch a swapped image.
-# Two of the dictionary's own images collide on it:
-#
-#   dictionary_word_user_shot_light.png     191 distinct colours
-#   attribution_screen_user_shot_light.png  191 distinct colours
-#
-# and the bytes of one written over the other **passed the census** - measured,
-# with the write verified by SHA-256 before and after. That is the limitation
-# the section above states ("two images sharing a count would still pass"),
-# and this round's images are what turned it from a theoretical gap into a
-# measured one.
-#
-# So the census now checks **two** numbers per image: the number of distinct
-# colours, and the number of pixels in the image's most common colour. The two
-# are independent statistics of the same histogram, and no two of the thirty-one
-# committed images share a pair:
-#
-#   (191, 1611901)  attribution_screen_user_shot_light
-#   (191, 1766343)  dictionary_word_user_shot_light
-#
-# A swap between them now fails on the second number.
+# Measured in an earlier round: two images shared 191 distinct colours, and
+# the bytes of one written over the other **passed the census** - verified by
+# SHA-256 before and after. That is the limitation the section above states
+# ("two images sharing a count would still pass"), and it is why the census now
+# checks **two** numbers per image: the number of distinct colours, and the
+# number of pixels in the image's most common colour. The two are independent
+# statistics of the same histogram.
 #
 # **It is still not an identity oracle.** Two images that agree on both
 # numbers would still pass, and a wrong-but-committed image is still invisible
 # to the pixel checks - the git staleness proxy below is the only thing that
 # sees an uncommitted rewrite.
 $ExpectedDominantCount = [ordered]@{
-  'test/goldens/goldens/app_info_screen_user_shot_dark.png'                 = 1344869
-  'test/goldens/goldens/app_info_screen_user_shot_light.png'                = 1625897
-  'test/goldens/goldens/attribution_screen_user_shot_dark.png'              = 1611915
-  'test/goldens/goldens/attribution_screen_user_shot_light.png'             = 1611918
+  'test/goldens/goldens/app_info_screen_user_shot_dark.png'                 = 928827
+  'test/goldens/goldens/app_info_screen_user_shot_light.png'                = 1032799
+  'test/goldens/goldens/attribution_screen_user_shot_dark.png'              = 1584964
+  'test/goldens/goldens/attribution_screen_user_shot_light.png'             = 1585002
   'test/goldens/goldens/custom_dictionary_screen_user_shot_dark.png'        = 1729786
   'test/goldens/goldens/custom_dictionary_screen_user_shot_light.png'       = 1753913
   'test/goldens/goldens/add_custom_word_screen_user_shot_dark.png'          = 1299237
   'test/goldens/goldens/add_custom_word_screen_user_shot_light.png'         = 1285563
   'test/goldens/goldens/custom_words_screen_user_shot_dark.png'             = 1646236
   'test/goldens/goldens/custom_words_screen_user_shot_light.png'            = 1642873
-  'test/goldens/goldens/dictionary_search_user_shot_dark.png'         = 2046056
-  'test/goldens/goldens/dictionary_search_user_shot_light.png'        = 2053392
-  'test/goldens/goldens/dictionary_word_user_shot_dark.png'                 = 1766339
-  'test/goldens/goldens/dictionary_word_user_shot_light.png'                = 1766343
   'test/goldens/goldens/favorites_screen_user_shot_dark.png'                = 1960461
   'test/goldens/goldens/favorites_screen_user_shot_light.png'               = 1936867
   'test/goldens/goldens/flashcards_screen_user_shot_dark.png'         = 946814
   'test/goldens/goldens/flashcards_screen_user_shot_light.png'        = 922585
-  'test/goldens/goldens/home_screen_user_shot_dark.png'               = 801110
-  'test/goldens/goldens/home_screen_user_shot_light.png'              = 1017238
-  'test/goldens/goldens/home_shell_user_shot.png'                     = 1017238
-  'test/goldens/goldens/more_screen_favourites_user_shot_dark.png'    = 1602491
-  'test/goldens/goldens/more_screen_favourites_user_shot_light.png'   = 1562700
-  'test/goldens/goldens/more_screen_user_shot_dark.png'               = 831770
-  'test/goldens/goldens/more_screen_user_shot_light.png'              = 1064460
+  'test/goldens/goldens/home_screen_user_shot_dark.png'               = 797606
+  'test/goldens/goldens/home_screen_user_shot_light.png'              = 1014775
+  'test/goldens/goldens/home_shell_user_shot.png'                     = 1014775
+  'test/goldens/goldens/more_screen_favourites_user_shot_dark.png'    = 1380476
+  'test/goldens/goldens/more_screen_favourites_user_shot_light.png'   = 1328879
+  'test/goldens/goldens/more_screen_user_shot_dark.png'               = 737348
+  'test/goldens/goldens/more_screen_user_shot_light.png'              = 1150873
   'test/goldens/goldens/quiz_result_screen_user_shot_dark.png'              = 1345790
   'test/goldens/goldens/quiz_result_screen_user_shot_light.png'             = 1332780
   'test/goldens/goldens/quiz_screen_correct_user_shot_dark.png'             = 1227232
@@ -404,8 +375,8 @@ $ExpectedDominantCount = [ordered]@{
   'test/goldens/goldens/quiz_setup_screen_user_shot_light.png'        = 1762237
   'test/goldens/goldens/stats_screen_user_shot_dark.png'                    = 1270418
   'test/goldens/goldens/stats_screen_user_shot_light.png'                   = 1270423
-  'test/goldens/goldens/word_detail_user_shot_dark.png'                     = 1265041
-  'test/goldens/goldens/word_detail_user_shot_light.png'                    = 1227391
+  'test/goldens/goldens/word_detail_user_shot_dark.png'                     = 1264585
+  'test/goldens/goldens/word_detail_user_shot_light.png'                    = 1226187
 }
 
 # The one directory the default list is allowed to cover.
@@ -645,8 +616,8 @@ foreach ($relative in $ImagePath) {
     # --- the distinct-colour baseline ---------------------------------------------
     # A currency detector, not an identity oracle. See $ExpectedColourCount above
     # for what it does not catch; the short version is that two images with the
-    # same count would still both pass - **and two of this round's images do**,
-    # which is why $ExpectedDominantCount below exists.
+    # same count would still both pass - which is why $ExpectedDominantCount
+    # below exists.
     $normalised = $relative -replace '\\', '/'
     if ($ExpectedColourCount.Contains($normalised)) {
       $expected = $ExpectedColourCount[$normalised]
@@ -663,8 +634,7 @@ foreach ($relative in $ImagePath) {
     # --- the dominant-colour baseline ---------------------------------------------
     # **The second, independent statistic.** The number of pixels in the image's
     # most common colour. It is what catches a swap between two images that
-    # happen to share a distinct-colour count - and the measurement above says
-    # two of them do.
+    # happen to share a distinct-colour count - a collision measured once.
     $dominant = ($counts.GetEnumerator() |
         Sort-Object -Property Value -Descending |
         Select-Object -First 1)

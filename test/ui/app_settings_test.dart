@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:lexilearn/app.dart';
 import 'package:lexilearn/data/vocab_repository.dart';
+import 'package:lexilearn/design/app_version.dart';
 import 'package:lexilearn/ui/settings/app_settings_controller.dart';
 import 'package:lexilearn/domain/vocab_entry.dart';
 import 'package:lexilearn/domain/vocab_pack.dart';
@@ -13,6 +14,7 @@ import 'package:lexilearn/ui/home_shell.dart';
 import 'package:lexilearn/ui/link/external_link.dart';
 import 'package:lexilearn/ui/settings/app_info_screen.dart';
 import 'package:lexilearn/ui/settings/settings_screen.dart';
+import 'package:lexilearn/ui/translation/translation_bundles_screen.dart';
 import 'package:sqflite/sqflite.dart' show Database;
 
 import '../helpers/test_env.dart';
@@ -21,11 +23,20 @@ import '../helpers/test_env.dart';
 const _moreAboutLabel = 'حول التطبيق';
 const _settingsTitle = 'الإعدادات';
 const _attributionLabel = 'المصادر';
+const _translationBundlesTitle = 'حِزم الترجمة';
+const _translationBundlesRow =
+    ValueKey<String>('settings-translation-bundles');
 const _themeSystem = 'حسب النظام';
 const _themeLight = 'فاتح';
 const _themeDark = 'داكن';
-const _telegramLabel = 'تواصل معي على تيلغرام';
+const _telegramLabel = 'تيليغرام';
 const _developerName = 'Muhanad';
+const _developerLabel = 'المطور';
+const _privacyTitle = 'خصوصيتك أولاً';
+const _privacyBody =
+    'الترجمة تعمل على جهازك دون إنترنت. يُستخدم الإنترنت فقط لتنزيل حزم '
+    'اللغات التي تختارها. لا حسابات ولا تتبّع ولا أذونات تخزين، وكل بياناتك '
+    'محفوظة على جهازك.';
 
 const _moreAboutRow = ValueKey<String>('more-about-row');
 const _moreSettingsRow = ValueKey<String>('more-settings-row');
@@ -157,10 +168,10 @@ void main() {
       // suitable; change it.**
       //
       // A pair of scales reads as *justice*, *weighing* and *balance*, and the
-      // row it sits beside is about where the words came from and who wrote
-      // them. **A library of books is what that is**: the collection the app's
-      // words are read out of, which is exactly what the screen the row opens
-      // lists — the dictionary's licence and its three upstream projects.
+      // row it sits beside is about where the app's translation engine and
+      // models came from and who wrote them. **A library of books is what that
+      // is**: the collection of sources the screen the row opens lists — the
+      // engine's licence, the models' licence and their upstream projects.
       await openAbout(tester);
       await scrollTo(tester, find.byKey(_aboutSourcesRow));
 
@@ -194,7 +205,33 @@ void main() {
       expect(find.text(_developerName), findsOneWidget,
           reason: 'the developer name is on the about screen, not just in a '
               'constant nobody can reach');
-      expect(find.text('المطور'), findsOneWidget);
+      expect(find.text(_developerLabel), findsOneWidget);
+    });
+
+    testWidgets('shows the version from AppVersion.version, the Telegram '
+        'handle, and the privacy note last', (tester) async {
+      // The reference image shows `1.2.2`; the app must show its own version,
+      // read from the one constant, never the number from the mock-up.
+      await openAbout(tester);
+
+      expect(find.text(AppVersion.version), findsOneWidget);
+      expect(find.text('1.2.2'), findsNothing);
+      expect(find.text(_telegramLabel), findsOneWidget);
+      expect(find.text('MUHANAD_D@'), findsOneWidget);
+      expect(find.textContaining('تواصل معي'), findsNothing,
+          reason: 'the Telegram row is labelled «تيليغرام» and nothing longer');
+
+      // Privacy is the very last card, below the sources row, and its copy
+      // describes the translation product: on-device translation, optional
+      // language-pack downloads, no accounts or tracking, no storage permission.
+      await scrollTo(tester, find.text(_privacyTitle));
+      expect(find.text(_privacyTitle), findsOneWidget);
+      expect(find.text(_privacyBody), findsOneWidget);
+      expect(
+        tester.getTopLeft(find.text(_privacyTitle)).dy,
+        greaterThan(tester.getTopLeft(find.byKey(_aboutSourcesRow)).dy),
+        reason: 'the sources row sits above the privacy card',
+      );
     });
 
     testWidgets('reaches the same Telegram chat', (tester) async {
@@ -255,14 +292,13 @@ void main() {
       expect(telegramContactUri.toString(), 'https://t.me/MUHANAD_D');
     });
 
-    test('the shipped URL carries no permission', () {
-      // Item 5's dependency check, and `docs/engineering-standards.md` §12's
-      // "re-verify after any dependency change" as far as it can be discharged
-      // without running a Gradle build. **What this proves:** the two manifests
-      // that get merged contain no `<uses-permission>`. **What it does not
-      // prove:** the final merged manifest inside a built APK — this round was
-      // not permitted to run `flutter build`, so §12's end-to-end re-verification
-      // is still outstanding and is recorded as such rather than claimed.
+    test('the manifest declares only the INTERNET permission and nothing else',
+        () {
+      // `docs/engineering-standards.md` §12: the app is offline except for
+      // downloading optional translation bundles. INTERNET is the one
+      // permission that needs; no network-state, storage or location
+      // permission may creep in through the app manifest or the launcher
+      // plugin that opens the Telegram link.
       const appManifest = 'android/app/src/main/AndroidManifest.xml';
 
       // **The plugin's manifest is found through the resolved package config,
@@ -275,17 +311,28 @@ void main() {
           reason: 'url_launcher_android must be in the resolved package config; '
               'if it was dropped, the check below would be asserting nothing');
 
-      for (final path in <String>[appManifest, pluginManifest!]) {
-        final file = File(path);
-        expect(file.existsSync(), isTrue,
-            reason: '$path is the manifest the merger reads; if it moved, this '
-                'check is silently asserting nothing');
-        final xml = file.readAsStringSync();
-        expect(xml.contains('<uses-permission'),
-            isFalse,
-            reason: '$path declares a permission, so the offline claim in §12 is '
-                'no longer true and the launcher decision must be revisited');
-      }
+      final appFile = File(appManifest);
+      final pluginFile = File(pluginManifest!);
+      expect(appFile.existsSync(), isTrue);
+      expect(pluginFile.existsSync(), isTrue);
+
+      Iterable<String> permissionsIn(File file) => RegExp(
+            r'<uses-permission[^>]*android:name="([^"]+)"',
+          ).allMatches(file.readAsStringSync()).map((m) => m.group(1)!);
+
+      final appPermissions = permissionsIn(appFile).toList();
+      expect(
+        appPermissions,
+        <String>['android.permission.INTERNET'],
+        reason: 'the app manifest may request INTERNET and no other permission',
+      );
+      final pluginPermissions = permissionsIn(pluginFile).toList();
+      expect(
+        pluginPermissions,
+        isEmpty,
+        reason: 'url_launcher_android must not merge any permission into the '
+            'final manifest',
+      );
     });
   });
 
@@ -477,6 +524,44 @@ void main() {
 
       expect(controller.mode, ThemeMode.light,
           reason: 'a later reload (e.g. after a backup restore) must win');
+    });
+  });
+
+  group('translation bundles', () {
+    testWidgets('the translation bundle manager is reached from Settings',
+        (tester) async {
+      await openSettings(tester);
+
+      final entry = find.byKey(_translationBundlesRow);
+      expect(entry, findsOneWidget);
+      await scrollTo(tester, entry);
+      expect(entry, findsOneWidget);
+      expect(
+        find.descendant(of: entry, matching: find.text(_translationBundlesTitle)),
+        findsOneWidget,
+      );
+
+      await tester.tap(entry);
+      await tester.pumpAndSettle();
+      await settleDatabase(tester);
+
+      expect(find.byType(TranslationBundlesScreen), findsOneWidget);
+      expect(
+        find.descendant(
+          of: find.byType(AppBar),
+          matching: find.text(_translationBundlesTitle),
+        ),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey<String>('translation-bundle-row-ar')),
+        findsOneWidget,
+        reason: 'the bundled Arabic bundle is always listed',
+      );
+      expect(
+        find.text('مدمجة مع التطبيق'),
+        findsOneWidget,
+      );
     });
   });
 }

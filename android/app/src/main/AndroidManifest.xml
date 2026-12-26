@@ -1,4 +1,10 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- The only permission the app requests. Flutter uses it to download
+         optional language bundles into app-private storage; the offline
+         translation WebView itself is served entirely by
+         TranslatorWebHost.shouldInterceptRequest and never reaches the
+         network. Do not add ACCESS_NETWORK_STATE or storage permissions. -->
+    <uses-permission android:name="android.permission.INTERNET"/>
     <application
         android:label="LexiLearn"
         android:supportsRtl="true"

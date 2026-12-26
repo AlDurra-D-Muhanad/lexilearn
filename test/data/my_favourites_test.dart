@@ -2,15 +2,15 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:lexilearn/data/vocab_repository.dart';
 import 'package:lexilearn/domain/backup_codec.dart';
 import 'package:lexilearn/domain/backup_document.dart';
-import 'package:lexilearn/domain/dictionary_pack.dart';
+import 'package:lexilearn/domain/custom_dictionary.dart';
 import 'package:lexilearn/domain/my_favourites_pack.dart';
 import 'package:lexilearn/domain/pack_codec.dart';
+import 'package:lexilearn/domain/study_packs.dart';
 import 'package:lexilearn/domain/vocab_entry.dart';
 import 'package:lexilearn/domain/vocab_pack.dart';
 import 'package:lexilearn/domain/word_progress.dart';
 
 import '../helpers/test_env.dart';
-import 'dictionary/dictionary_test_env.dart';
 
 /// The "My Favourites" pack: derived, never stored.
 ///
@@ -52,9 +52,6 @@ void main() {
   setUp(() async {
     harness = await TestHarness.create(packs: <VocabPack>[starterPack]);
     repository = harness.repository;
-    // The dictionary's **row**, so a favourite filed under its key can be
-    // written at all: `favorites.pack_key` is a foreign key onto `packs`.
-    await repository.ensureDictionaryPack();
   });
 
   tearDown(() async {
@@ -107,11 +104,10 @@ void main() {
 
     test('the derived pack holds a favourite from each of the two packs',
         () async {
-      // **The dictionary's own engine**, because the dictionary's words are in
-      // a read-only file of their own and not in this database at all.
-      final dictionary = await DictionaryFixture.open();
-      addTearDown(dictionary.close);
-      repository.attachDictionary(dictionary.engine);
+      final custom = await repository.addCustomWord(
+        term: 'serendipity',
+        meaning: 'حظ سعيد',
+      );
 
       await repository.setFavorite(
         packKey: starterPackKey,
@@ -119,41 +115,40 @@ void main() {
         isFavorite: true,
       );
       await repository.setFavorite(
-        packKey: dictionaryPackKey,
-        entryId: dictionaryEntryId('child'),
+        packKey: customDictionaryPackKey,
+        entryId: custom.id,
         isFavorite: true,
       );
 
       final ids = await derivedIds();
       expect(ids, hasLength(2));
       expect(ids, contains('myfav:english_ar_v1:ghost-clusters-4da03e'));
-      // **The dictionary's own namespaced id, kept whole**, so the origin is
+      // **The stored pack's own namespaced id, kept whole**, so the origin is
       // readable in the id.
-      expect(ids, contains('myfav:dictionary_en_ar:dict:child'));
+      expect(ids, contains('myfav:my_dictionary:${custom.id}'));
 
-      // **And the dictionary's entry is the dictionary's**, resolved through
-      // the engine rather than out of this database's `entries` table.
-      final child = (await repository.myFavourites())
-          .firstWhere((entry) => entry.id == 'myfav:dictionary_en_ar:dict:child');
-      expect(child.term, 'child');
-      expect(child.translations, isNotEmpty);
+      final other = (await repository.myFavourites())
+          .firstWhere((entry) => entry.id == 'myfav:my_dictionary:${custom.id}');
+      expect(other.term, 'serendipity');
+      expect(other.translations, <String>['حظ سعيد']);
     });
 
     test('the same English word in both packs is two entries under two ids',
         () async {
-      final dictionary = await DictionaryFixture.open();
-      addTearDown(dictionary.close);
-      repository.attachDictionary(dictionary.engine);
+      final custom = await repository.addCustomWord(
+        term: 'child',
+        meaning: 'طفل',
+      );
 
-      // "child" in the starter set, and "child" in the dictionary.
+      // "child" in the starter set, and "child" in the custom dictionary.
       await repository.setFavorite(
         packKey: starterPackKey,
         entryId: 'child-9f21c4',
         isFavorite: true,
       );
       await repository.setFavorite(
-        packKey: dictionaryPackKey,
-        entryId: dictionaryEntryId('child'),
+        packKey: customDictionaryPackKey,
+        entryId: custom.id,
         isFavorite: true,
       );
 
@@ -168,7 +163,7 @@ void main() {
         entries.map((entry) => entry.id),
         containsAll(<String>[
           'myfav:english_ar_v1:child-9f21c4',
-          'myfav:dictionary_en_ar:dict:child',
+          'myfav:my_dictionary:${custom.id}',
         ]),
       );
     });
@@ -265,7 +260,7 @@ void main() {
       // — and the active pack is what the word of the day and the flashcards
       // draw from. A derived pack that sorted first would take the app over
       // the moment a user saved one word.
-      expect(packs.first.packKey, dictionaryPackKey);
+      expect(packs.first.packKey, starterPackKey);
       // **And it is last**, so choosing it is a deliberate act.
       expect(packs.last.packKey, myFavouritesPackKey);
     });
@@ -282,18 +277,12 @@ void main() {
           reason: 'a key is an identifier and must not reach the user');
     });
 
-    test('the list counts saved words without resolving each one', () async {
-      final dictionary = await DictionaryFixture.open();
-      addTearDown(dictionary.close);
+    test('the list counts saved words', () async {
       await repository.setFavorite(
-        packKey: dictionaryPackKey,
-        entryId: dictionaryEntryId('child'),
+        packKey: starterPackKey,
+        entryId: 'ghost-clusters-4da03e',
         isFavorite: true,
       );
-      // Any attempt to resolve the saved dictionary word now fails, so a
-      // `packs()` that calls `myFavourites()` to get the count breaks here.
-      await dictionary.close();
-      repository.attachDictionary(dictionary.engine);
 
       final packs = await repository.packs();
       final derived =
@@ -456,28 +445,22 @@ void main() {
           isNot(derived.map((entry) => entry.id)));
     });
 
-    test('the dictionary\'s saved words are in the favourites list too',
+    test('the custom dictionary\'s saved words are in the favourites list too',
         () async {
-      // **A defect this round found.** The favourites list used to answer with
-      // nothing for the dictionary, because it resolved the ids against this
-      // database's `entries` table and the dictionary has no rows there — so
-      // the derived pack, which resolves the same rows against the right
-      // source, showed the words the favourites list did not. Two views of one
-      // truth must agree.
-      final dictionary = await DictionaryFixture.open();
-      addTearDown(dictionary.close);
-      repository.attachDictionary(dictionary.engine);
-
+      final custom = await repository.addCustomWord(
+        term: 'serendipity',
+        meaning: 'حظ سعيد',
+      );
       await repository.setFavorite(
-        packKey: dictionaryPackKey,
-        entryId: dictionaryEntryId('child'),
+        packKey: customDictionaryPackKey,
+        entryId: custom.id,
         isFavorite: true,
       );
 
-      final listed = await repository.favorites(dictionaryPackKey);
+      final listed = await repository.favorites(customDictionaryPackKey);
       expect(listed, hasLength(1));
-      expect(listed.single.term, 'child');
-      expect(listed.single.id, dictionaryEntryId('child'));
+      expect(listed.single.term, 'serendipity');
+      expect(listed.single.id, custom.id);
     });
   });
 

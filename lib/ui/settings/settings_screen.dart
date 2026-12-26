@@ -7,6 +7,7 @@ import 'package:lexilearn/domain/my_favourites_pack.dart';
 import 'package:lexilearn/ui/packs/packs_controller.dart';
 import 'package:lexilearn/ui/settings/app_settings_controller.dart';
 import 'package:lexilearn/ui/theme/app_surface.dart';
+import 'package:lexilearn/ui/translation/translation_bundles_screen.dart';
 import 'package:provider/provider.dart';
 
 /// The chrome, in Arabic — the app is RTL end to end.
@@ -16,6 +17,8 @@ const String _themeSystem = 'حسب النظام';
 const String _themeLight = 'فاتح';
 const String _themeDark = 'داكن';
 const String _packsHeading = 'الحزم';
+const String _translationHeading = 'حِزم الترجمة';
+const String _translationSubtitle = 'نزّل لغات إضافية للترجمة دون إنترنت';
 const String _backupHeading = 'النسخ الاحتياطي';
 const String _bundledChip = 'مدمجة';
 const String _importPack = 'استيراد حزمة';
@@ -236,6 +239,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         children: <Widget>[
                           _ThemeSection(settings: settings),
                           const SizedBox(height: AppSpacing.l),
+                          const _TranslationBundlesEntry(),
+                          const SizedBox(height: AppSpacing.l),
                           _PacksSection(
                             packs: _packs.packs,
                             activePackKey: _activePackKey,
@@ -422,6 +427,80 @@ class _ThemeSegment extends StatelessWidget {
           ),
         ),
       ),
+    );
+  }
+}
+
+/// The door to [TranslationBundlesScreen], where the user downloads and
+/// removes the offline translation languages.
+///
+/// It sits above the study packs because it belongs to the translator, not to
+/// the vocabulary decks: the Home pill's sheet lists only the bundles installed
+/// here and sends the user to this screen for the rest.
+class _TranslationBundlesEntry extends StatelessWidget {
+  const _TranslationBundlesEntry();
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final isDark = theme.brightness == Brightness.dark;
+    final secondary =
+        isDark ? AppColors.textSecondaryDark : AppColors.textSecondaryLight;
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: <Widget>[
+        Text(_translationHeading, style: theme.textTheme.titleMedium),
+        const SizedBox(height: AppSpacing.s),
+        AppSurface(
+          padding: EdgeInsets.zero,
+          child: InkWell(
+            key: const ValueKey<String>('settings-translation-bundles'),
+            onTap: () {
+              Navigator.of(context).push(
+                MaterialPageRoute<void>(
+                  builder: (_) => const TranslationBundlesScreen(),
+                ),
+              );
+            },
+            child: Padding(
+              padding: const EdgeInsets.all(AppSpacing.m),
+              child: Row(
+                children: <Widget>[
+                  Icon(
+                    Icons.translate_rounded,
+                    color: AppColors.accentInk(isDark),
+                  ),
+                  const SizedBox(width: AppSpacing.m),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: <Widget>[
+                        Text(
+                          _translationHeading,
+                          style: theme.textTheme.bodyLarge
+                              ?.copyWith(fontWeight: FontWeight.w600),
+                        ),
+                        const SizedBox(height: 2),
+                        Text(
+                          _translationSubtitle,
+                          style: theme.textTheme.bodySmall
+                              ?.copyWith(color: secondary),
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(width: AppSpacing.s),
+                  Icon(
+                    Icons.chevron_left_rounded,
+                    color: secondary,
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ],
     );
   }
 }

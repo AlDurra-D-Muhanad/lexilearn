@@ -149,10 +149,10 @@ Future<void> _onCreate(Database db, int version) async {
   // `ON DELETE CASCADE` runs on a **DELETE**, and `INSERT OR REPLACE` is a
   // delete followed by an insert. So a pack row written with
   // `ConflictAlgorithm.replace` deletes itself on the way in — and takes every
-  // favourite filed under it with it. The dictionary's row is rewritten on
-  // **every launch** (`main()` → `ensureDictionaryPack` → `insertPackRow`), so
-  // that was enough to wipe the user's saved words every time they opened the
-  // app: «كلما اخرج من التطبيق تمسح حزمة المفضلة كليا».
+  // favourite filed under it with it. Before it was retired, the dictionary's
+  // pack row was rewritten on **every launch** (`main()` → `ensureDictionaryPack`
+  // → `insertPackRow`), so that was enough to wipe the user's saved words every
+  // time they opened the app: «كلما اخرج من التطبيق تمسح حزمة المفضلة كليا».
   //
   // **The rule that follows: a row anybody cascades from is never written with
   // a replace.** `PackDao._writePackRow` is the only writer of `packs`, and it

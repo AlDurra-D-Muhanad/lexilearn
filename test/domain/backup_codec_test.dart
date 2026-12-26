@@ -5,10 +5,11 @@ import 'package:lexilearn/data/database.dart';
 import 'package:lexilearn/domain/backup_codec.dart';
 import 'package:lexilearn/domain/backup_document.dart';
 import 'package:lexilearn/domain/custom_dictionary.dart';
-import 'package:lexilearn/domain/dictionary_pack.dart';
+import 'package:lexilearn/domain/legacy_dictionary.dart';
 import 'package:lexilearn/domain/my_favourites_pack.dart';
 import 'package:lexilearn/domain/pack_codec.dart';
 import 'package:lexilearn/domain/quiz_session_result.dart';
+import 'package:lexilearn/domain/study_packs.dart';
 import 'package:lexilearn/domain/vocab_entry.dart';
 import 'package:lexilearn/domain/vocab_pack.dart';
 import 'package:lexilearn/domain/word_progress.dart';
@@ -491,7 +492,7 @@ void main() {
     test('reserved pack ids are refused in a backup', () {
       for (final reserved in <String>[
         myFavouritesPackKey,
-        dictionaryPackKey,
+        legacyDictionaryPackKey,
       ]) {
         final encoded = jsonEncode(<String, Object?>{
           'schemaVersion': 1,
@@ -967,8 +968,8 @@ void main() {
         );
       });
 
-      test('a progress row under the derived pack is an orphan, but the '
-          'dictionary is legitimate', () {
+      test('a progress row under the derived pack is an orphan, while a '
+          'legacy dictionary row is dropped', () {
         expect(
           () => BackupCodec.decode(document(
             packs: '[${jsonFor(pack)}]',
@@ -981,19 +982,20 @@ void main() {
         );
         final decoded = BackupCodec.decode(document(
           packs: '[${jsonFor(pack)}]',
-          progress: '[{"entryId":"a","packKey":"$dictionaryPackKey"}]',
+          progress: '[{"entryId":"a","packKey":"$legacyDictionaryPackKey"}]',
         ));
-        expect(decoded.progress.single.packKey, dictionaryPackKey);
+        expect(decoded.progress, isEmpty,
+            reason: 'the retired dictionary no longer exists to attach it to');
       });
 
-      test('dictionary favourites are legitimate while an orphan under any '
-          'other pack is refused', () {
+      test('legacy dictionary favourites are dropped while an orphan under '
+          'any other pack is refused', () {
         final decoded = BackupCodec.decode(document(
           packs: '[${jsonFor(pack)}]',
-          favorites: '[{"packKey":"$dictionaryPackKey",'
+          favorites: '[{"packKey":"$legacyDictionaryPackKey",'
               '"entryId":"dict:abandon"}]',
         ));
-        expect(decoded.favorites.single.packKey, dictionaryPackKey);
+        expect(decoded.favorites, isEmpty);
         expect(
           () => BackupCodec.decode(document(
             packs: '[${jsonFor(pack)}]',
@@ -1006,23 +1008,24 @@ void main() {
         );
       });
 
-      test('dictionary progress and dictionary or derived-pack sessions are '
-          'legitimate', () {
+      test('legacy dictionary progress and sessions are dropped, while '
+          'derived-pack sessions are legitimate', () {
         final decoded = BackupCodec.decode(document(
           packs: '[${jsonFor(pack)}]',
-          progress: '[{"entryId":"dict:abandon","packKey":"$dictionaryPackKey"}]',
+          progress: '[{"entryId":"dict:abandon",'
+              '"packKey":"$legacyDictionaryPackKey"}]',
           sessions: '['
-              '{"packKey":"$dictionaryPackKey",'
+              '{"packKey":"$legacyDictionaryPackKey",'
               '"startedAt":"2026-10-14T00:00:00Z","totalQuestions":4,'
               '"correctCount":3},'
               '{"packKey":"$myFavouritesPackKey",'
               '"startedAt":"2026-10-14T01:00:00Z","totalQuestions":5,'
               '"correctCount":2}]',
         ));
-        expect(decoded.progress.single.packKey, dictionaryPackKey);
+        expect(decoded.progress, isEmpty);
         expect(
           decoded.sessions.map((session) => session.packKey).toList(),
-          <String>[dictionaryPackKey, myFavouritesPackKey],
+          <String>[myFavouritesPackKey],
         );
       });
     });

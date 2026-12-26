@@ -4,7 +4,6 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:lexilearn/app.dart';
-import 'package:lexilearn/data/dictionary/dictionary_models.dart';
 import 'package:lexilearn/data/vocab_repository.dart';
 import 'package:lexilearn/design/design_tokens.dart';
 import 'package:lexilearn/domain/custom_dictionary.dart';
@@ -14,13 +13,11 @@ import 'package:lexilearn/domain/vocab_pack.dart';
 import 'package:lexilearn/ui/custom_dictionary/add_custom_word_screen.dart';
 import 'package:lexilearn/ui/custom_dictionary/custom_dictionary_screen.dart';
 import 'package:lexilearn/ui/custom_dictionary/custom_words_screen.dart';
-import 'package:lexilearn/ui/dictionary/attribution_screen.dart';
-import 'package:lexilearn/ui/dictionary/dictionary_controller.dart';
-import 'package:lexilearn/ui/dictionary/dictionary_word_screen.dart';
 import 'package:lexilearn/ui/flashcards/flashcard_controller.dart';
 import 'package:lexilearn/ui/flashcards/flashcards_screen.dart';
 import 'package:lexilearn/ui/home/home_screen.dart';
 import 'package:lexilearn/ui/more/more_screen.dart';
+import 'package:lexilearn/ui/settings/attribution_screen.dart';
 import 'package:lexilearn/ui/settings/settings_screen.dart';
 import 'package:lexilearn/ui/quiz/quiz_controller.dart';
 import 'package:lexilearn/ui/quiz/quiz_result_screen.dart';
@@ -32,7 +29,6 @@ import 'package:lexilearn/ui/wallpaper/wallpaper_catalog.dart';
 import 'package:lexilearn/ui/word_detail/word_detail_screen.dart';
 import 'package:provider/provider.dart';
 
-import '../data/dictionary/dictionary_test_env.dart';
 import '../helpers/test_env.dart';
 
 /// The one Home tile that pushes a route rather than selecting a bar
@@ -64,10 +60,6 @@ const _favoritesTile = 'المفضلة';
 const _customDictionaryTile = 'قاموسك الخاص';
 const _addWordCard = 'إضافة كلمة';
 const _customWordsCard = 'الكلمات المضافة';
-
-/// The query that drives the search field, so the reference image shows a
-/// **named** word rather than whichever one the calendar picked.
-const _searchQuery = 'serenity';
 
 /// `pumpShell` mounts `LexiLearnApp(repository:)` — the real app — so this file
 /// does not import `app.dart` itself; it mounts through the shared helper like
@@ -605,57 +597,18 @@ void main() {
     });
   }
 
-  // --- the dictionary ------------------------------------------------------------
+  // --- the attribution screen ----------------------------------------------------
   //
-  // **Six images, and they are the screens this round added.** The
-  // dictionary's own search results, its word screen and its attribution
-  // screen, each in both modes, because each of them names a different set of
-  // brand tokens per brightness and because a screen the census does not read
-  // is a screen nothing checks.
-  //
-  // **Their own harness, and the reason is the same as `_openDeck`'s.** The
-  // shared harness has no dictionary, so the shell would resolve the starter
-  // pack and the search field would search the wrong thing. The dictionary
-  // harness attaches the shipped artefact's engine to its repository, and the
-  // shell then resolves the **dictionary** as the active pack — which is the
-  // default in the shipping app, and is what these images are of.
+  // Two images for the licences and sources card the translator added: the
+  // runtime, the Firefox Translations models and the bundled texts, each in
+  // both modes. Reached the way a user reaches it — More → About → Sources.
   for (final brightness in <Brightness>[Brightness.light, Brightness.dark]) {
     final mode = brightness == Brightness.dark ? 'dark' : 'light';
-
-    testWidgets('dictionary search user shot, $mode', (tester) async {
-      useAPhone(tester);
-      await _setMode(tester, brightness);
-      await _openDictionary(tester);
-      await _typeDictionaryQuery(tester);
-      // **The result is asserted, not photographed.** A reference image that
-      // showed an empty search would look exactly as plausible as one that
-      // showed a word.
-      expect(find.text(_dictionaryQuery), findsWidgets);
-
-      await expectLater(
-        find.byType(MaterialApp),
-        matchesGoldenFile('goldens/dictionary_search_user_shot_$mode.png'),
-        skip: _goldenSkipReason,
-      );
-    });
-
-    testWidgets('dictionary word user shot, $mode', (tester) async {
-      useAPhone(tester);
-      await _setMode(tester, brightness);
-      await _openDictionary(tester);
-      await _openDictionaryWord(tester);
-
-      await expectLater(
-        find.byType(MaterialApp),
-        matchesGoldenFile('goldens/dictionary_word_user_shot_$mode.png'),
-        skip: _goldenSkipReason,
-      );
-    });
 
     testWidgets('attribution screen user shot, $mode', (tester) async {
       useAPhone(tester);
       await _setMode(tester, brightness);
-      await _openDictionary(tester);
+      await pumpShell(tester, harness.repository);
       await _openAttribution(tester);
 
       await expectLater(
@@ -747,103 +700,6 @@ void main() {
 /// **المصادر**, and the wording is the ruling's: the row names the licences and
 /// the credits, and the screen it opens is titled «المصادر والمصادر».
 const String _attributionMenuLabel = 'المصادر';
-
-/// The query the dictionary search is driven with, so the reference image
-/// shows a **named** word rather than whichever one the dictionary offered.
-const String _dictionaryQuery = 'child';
-
-/// The dictionary's own harness: the shipped artefact, opened, with its
-/// engine attached to the repository.
-///
-/// **Its own harness, and the reason is the same as `_openDeck`'s.** The
-/// shared harness has no dictionary, so the shell resolves the starter pack
-/// and every destination is scoped to it. Attaching the dictionary's engine
-/// makes `packs()` answer with the dictionary first, which makes the
-/// dictionary the active pack — which is the default in the shipping app and
-/// is what these images are of.
-class _DictionaryHarness {
-  _DictionaryHarness(this.harness, this.controller, this.entry);
-
-  final TestHarness harness;
-  final DictionaryController controller;
-  final DictionaryEntry entry;
-}
-
-/// Opens the shipped dictionary and mounts the app on it.
-Future<_DictionaryHarness> _openDictionary(WidgetTester tester) async {
-  // **Every real read in here goes through `runAsync`.** A `testWidgets` body
-  // runs in a fake-async zone, and a real sqflite future never completes
-  // there — the failure mode is a ten-minute hang with no message naming the
-  // cause (`docs/engineering-standards.md` §5).
-  final fixture = await tester.runAsync(DictionaryFixture.open);
-  addTearDown(fixture!.close);
-
-  final dictionaryHarness = await tester.runAsync(
-    () => TestHarness.create(packs: const <VocabPack>[_goldenPack]),
-  );
-  addTearDown(dictionaryHarness!.dispose);
-
-  // **The engine is attached to the repository**, so the shell's own start-up
-  // read resolves the dictionary as the active pack. Nothing about the
-  // dictionary is hard-coded into the shell.
-  dictionaryHarness.repository.attachDictionary(fixture.engine);
-
-  final controller = DictionaryController.ready(fixture.engine);
-  addTearDown(controller.dispose);
-  // **The attribution is read here, outside the fake-async zone.** The menu
-  // awaits it, and a real sqflite future never completes inside a
-  // `testWidgets` body — so the read is done here and the menu's await
-  // answers at once.
-  await tester.runAsync(controller.attribution);
-
-  await pumpShell(
-    tester,
-    dictionaryHarness.repository,
-    wallpaperSeed: _wallpaperSeed,
-    dictionary: controller,
-  );
-
-  final entry = (await tester.runAsync(
-    () => fixture.store.entryByNorm(_dictionaryQuery),
-  ))!;
-  return _DictionaryHarness(dictionaryHarness, controller, entry);
-}
-
-/// Types the dictionary's query into Home's search field.
-///
-/// **The dictionary's own settle, and the reason it is needed.** The shared
-/// `settleDatabase` counts the **app** database's operations; a dictionary
-/// read is on another file and is not one of them, so the shared settle can
-/// return while the dictionary is still answering — and the reference image
-/// would photograph the word «جارٍ البحث…» instead of a result. This gives
-/// the reply a real turn and pumps until the results are there, which is the
-/// same dance the shared helper performs for the app database.
-Future<void> _typeDictionaryQuery(WidgetTester tester) async {
-  await tester.enterText(find.byType(TextField), _dictionaryQuery);
-  await tester.pump(AppDurations.standard);
-  for (var round = 0; round < 50; round++) {
-    await tester.runAsync(
-      () => Future<void>.delayed(const Duration(milliseconds: 20)),
-    );
-    await tester.pump();
-    if (find.text(_dictionaryQuery).evaluate().length > 1) return;
-  }
-  fail('the dictionary search for "$_dictionaryQuery" never answered');
-}
-
-/// Opens the dictionary's word screen for the entry the search found.
-Future<void> _openDictionaryWord(WidgetTester tester) async {
-  await _typeDictionaryQuery(tester);
-  final row = find.descendant(
-    of: find.byType(ListView),
-    matching: find.text(_dictionaryQuery),
-  );
-  await tester.tap(row);
-  await tester.pumpAndSettle();
-  await settleDatabase(tester);
-  expect(find.byType(DictionaryWordScreen), findsOneWidget,
-      reason: 'the result row opens the dictionary word screen');
-}
 
 /// Opens the attribution screen from the about screen, reached from More.
 Future<void> _openAttribution(WidgetTester tester) async {
@@ -1199,46 +1055,24 @@ Future<void> _openFavorites(
   await settleDatabase(tester);
 }
 
-/// Searches for one word and taps its result, so the reference image shows a
-/// **named** word.
+/// Opens the word detail route for one **named** word, through the real app.
 ///
-/// **Not the word-of-the-day card**, and that is the point. The card shows
-/// whichever entry `WordOfTheDay.pick` lands on for today's date, so a golden
-/// captured through it changes with the calendar — the shell shot documents that
-/// and accepts it, because the card is *about* the calendar. The word detail
-/// screen is not, and a reference image that reads `ambition` on one day and
-/// `serenity` on the next is a reference nobody can compare against. The search
-/// row is the app's other real door into a word: `_EntryRow` → `onOpenWord` →
-/// `HomeShell._openWordDetail`.
-///
-/// **The wait after the debounce is `realTurnThenSettle`, not `settleDatabase`**,
-/// because Home's results list sits behind an indeterminate spinner; the
-/// measurement is on that helper. This file used to carry a private copy of it,
-/// and it was the *second* copy — `home_screen_test.dart`'s `_search` did the
-/// same two lines in the same order without knowing. Moved to
-/// `test/helpers/test_env.dart` in Task 14's fix round.
+/// The Home card's word is `WordOfTheDay.pick`'s choice for today's date, so a
+/// golden captured through it changes with the calendar — the shell shot
+/// documents that and accepts it, because the card is *about* the calendar.
+/// The word detail screen is not. The favourites list is Home's deterministic
+/// door into a word: [setFavorite] pins `serenity-1` (saved before the shell
+/// mounts, so the list is already populated when pushed) and tapping its row
+/// runs `HomeShell._openWordDetail`.
 Future<void> _openWordDetail(
   WidgetTester tester,
   VocabRepository repository,
 ) async {
-  await pumpShell(tester, repository);
-
-  await tester.enterText(find.byType(TextField), _searchQuery);
-  // `HomeScreen`'s debounce is `AppDurations.standard`, 250 ms — the same
-  // constant the implementation reads, so this is not a magic sleep.
-  await tester.pump(AppDurations.standard);
-  // The search is a database query of its own, issued once the debounce fires,
-  // and it sits behind that spinner. See `realTurnThenSettle` in
-  // `test/helpers/test_env.dart` — **not a symbol in this file**, which is what
-  // this comment used to point at, after that copy was deleted in the fix round.
-  await realTurnThenSettle(tester);
-
-  // Scoped to the results list, **not** a bare `find.text`. Measured: a bare one
-  // matches twice — the `EditableText` in the search field now holds the same
-  // string, because the test typed it — and `tap` rejects an ambiguous target.
+  await _seedFavorites(tester, repository);
+  await _openFavorites(tester, repository);
   await tester.tap(find.descendant(
     of: find.byType(ListView),
-    matching: find.text(_searchQuery),
+    matching: find.text('serenity'),
   ));
   await tester.pumpAndSettle();
   // The pushed route issues its own read from `initState`, and it draws no
@@ -1246,7 +1080,7 @@ Future<void> _openWordDetail(
   await settleDatabase(tester);
 
   expect(find.byType(WordDetailScreen), findsOneWidget,
-      reason: 'the result row opens the word detail route');
+      reason: 'the saved word row opens the word detail route');
 }
 
 /// Registers both bundled families with the test text engine.

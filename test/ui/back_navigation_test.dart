@@ -1,6 +1,5 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:lexilearn/design/design_tokens.dart';
 import 'package:lexilearn/domain/vocab_entry.dart';
 import 'package:lexilearn/domain/vocab_pack.dart';
 import 'package:lexilearn/ui/flashcards/flashcards_screen.dart';
@@ -181,12 +180,11 @@ void main() {
       useAPhone(tester);
       await pumpShell(tester, harness.repository);
 
-      await tester.enterText(find.byType(TextField), 'serenity');
-      await tester.pump(AppDurations.standard);
-      await realTurnThenSettle(tester);
+      // The word-of-the-day card's «معرفة المعنى» button is Home's door into
+      // `WordDetailScreen`; the translator field above it is not a word search.
       await tester.tap(find.descendant(
-        of: find.byType(ListView),
-        matching: find.text('serenity'),
+        of: find.byType(HomeScreen),
+        matching: find.text('معرفة المعنى'),
       ));
       await tester.pumpAndSettle();
       await settleDatabase(tester);
