@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:lexilearn/data/vocab_repository.dart';
 import 'package:lexilearn/design/design_tokens.dart';
@@ -654,11 +655,18 @@ void main() {
     testWidgets('exporting on a device with no file provider says so and recovers',
         (tester) async {
       // `path_provider` has no implementation under `flutter_test`, so the
-      // documents directory cannot be reached here. What this pins is the
-      // behaviour that *is* reachable: the controller stays alive, `isBusy`
-      // returns to false, and the user reads a sentence rather than a stack
-      // trace.
-      final controller = PacksController(repository: harness.repository);
+      // documents directory cannot be reached here. The missing plugin is
+      // injected rather than left to the host: on a Linux desktop host
+      // `path_provider_linux` is a Dart plugin and can resolve a real
+      // Documents directory, after which the export's real file I/O never
+      // settles inside `testWidgets`' fake-async zone (it failed CI on
+      // 2026-12-26 while passing on Windows). What this pins is the behaviour:
+      // the controller stays alive, `isBusy` returns to false, and the user
+      // reads a sentence rather than a stack trace.
+      final controller = PacksController(
+        repository: harness.repository,
+        backupDirectory: () async => throw MissingPluginException(),
+      );
       addTearDown(controller.dispose);
       await _pumpSettings(tester, harness.repository, controller: controller);
 
