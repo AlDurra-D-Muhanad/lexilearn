@@ -1,0 +1,67 @@
+name: add-bundled-models
+
+# Temporary one-shot workflow: downloads the remaining bundled Arabic-English
+# Bergamot model files from Mozilla's public model storage on GitHub's network
+# (the local upload link resets on transfers this large), verifies each against
+# the SHA-256 and size recorded in assets/translation/catalog.json, and commits
+# them to main. Removed again once the files are on main.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  add-models:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download and verify the missing bundled Arabic-English models
+        shell: bash
+        run: |
+          set -euo pipefail
+          base="https://storage.googleapis.com/moz-fx-translations-data--303e-prod-translations-data"
+          tmp="$(mktemp -d)"
+          cat > "$tmp/files.txt" <<'EOF'
+          assets/translation/ar/ar-en/model.aren.intgemm.alphas.bin|models/ar-en/retrain_base-memory_X9fDxFreTOCslPKzb1CXTg/exported/model.aren.intgemm.alphas.bin.gz|7b7af0282dc5f4d8805b9a298c2fa828967e3f09ca10f1942ebeea0b2cfc12fa|31561787
+          assets/translation/ar/en-ar/model.enar.intgemm.alphas.bin|models/en-ar/retrain_base-memory_G3CmhwG_TZext3cys-udHg/exported/model.enar.intgemm.alphas.bin.gz|ae659d7045fc2e5d6ba50583586a5d94ee4358d92c019847e37b57a0e627faa8|31561787
+          assets/translation/ar/en-ar/lex.50.50.enar.s2t.bin|models/en-ar/retrain_base-memory_G3CmhwG_TZext3cys-udHg/exported/lex.50.50.enar.s2t.bin.gz|2b7194817c5dd9225ca90c0d908cc92e1d6d1f45625781a5feb037ac568d6a61|3139692
+          assets/translation/ar/en-ar/vocab.enar.spm|models/en-ar/retrain_base-memory_G3CmhwG_TZext3cys-udHg/exported/vocab.enar.spm.gz|8d93c54aa5e2044c416ec680b5ff9af0227bd698521666e8b1a1ea1b041fbae8|863591
+          EOF
+          while IFS='|' read -r dest remote hash size; do
+            [ -z "$dest" ] && continue
+            if [ -f "$dest" ] && [ "$(sha256sum "$dest" | cut -d' ' -f1)" = "$hash" ]; then
+              echo "already present and verified: $dest"
+              continue
+            fi
+            echo "downloading $remote"
+            curl -fsSL --retry 5 --retry-delay 3 "$base/$remote" -o "$tmp/download.gz"
+            mkdir -p "$(dirname "$dest")"
+            gzip -dc "$tmp/download.gz" > "$dest"
+            actual="$(sha256sum "$dest" | cut -d' ' -f1)"
+            actual_size="$(stat -c %s "$dest")"
+            if [ "$actual" != "$hash" ]; then
+              echo "sha256 mismatch for $dest: got $actual, want $hash"
+              exit 1
+            fi
+            if [ "$actual_size" != "$size" ]; then
+              echo "size mismatch for $dest: got $actual_size, want $size"
+              exit 1
+            fi
+            echo "verified $dest ($actual_size bytes)"
+          done < "$tmp/files.txt"
+
+      - name: Commit and push to main
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add assets/translation/ar
+          if git diff --cached --quiet; then
+            echo "nothing to commit"
+            exit 0
+          fi
+          git commit -m "chore: bundle remaining Arabic-English Bergamot model files"
+          git push origin main
